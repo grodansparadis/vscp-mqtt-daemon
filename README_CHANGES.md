@@ -5,7 +5,14 @@ Add each change under **Unreleased** when it is made. When a release is
 tagged, rename **Unreleased** to the version and date, and start a new
 **Unreleased** section above it.
 
-##  v26.11.103
+## Unreleased
+
+## v26.12.109 - 2026-12-01
+
+- Build against vscp v26.12.1.3 (was d75d4f5c6). For the daemon this means among others: the `zone` in the JSON measurement block of CLASS2.MEASUREMENT_STR/FLOAT events is data byte 1 (it was the subzone), and floating point measurement values are read and written MSB first, as the specification says
+- CI: GitHub Actions off the deprecated Node 20 runtime
+
+## v26.11.103
 
 - Build against the latest vscp master (d75d4f5c6)
 - Man pages: only mqttvscpd(8) is built (with pandoc) and installed. Removed the generated pages, old scripts and the copied pages for commands and files the daemon does not have
