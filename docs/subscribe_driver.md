@@ -88,4 +88,4 @@ Valid values are
 | string | Comma separated string formatted payload will be expected. |
 | binary | Binary formatted payload will be expected. |
 
-The value set in [subscribe-format](#config-mqtt-general-subscribe-format) will be used if not set.
+The value set in [subscribe-format](configuring_the_vscp_daemon.md#config-mqtt-general-subscribe-format) will be used if not set.

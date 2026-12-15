@@ -11,8 +11,8 @@
   * [Files and directory structure](files_and_directory_structure.md)
 
 * Subscribing
-  * [Server subscriptions](subscribing_server.md)
-  * [Driver subscriptions](subscribing_driver.md)
+  * [Server subscriptions](subscribe_server.md)
+  * [Driver subscriptions](subscribe_driver.md)
 
 * Publishing
   * [Server publishing](publishing_server.md)
@@ -24,9 +24,9 @@
   * [VSCP UDP log helper](vscp_udp_log.md)
 
 * Server/Service Discovery
-  * [General](server_disovery.md)
-  * [High end server probe](server_disovery_probe.md)
-  * [Heartbeats](server_disovery_heartbeats.md)	
+  * [General](server_discovery.md)
+  * [High end server probe](server_discovery_probe.md)
+  * [Heartbeats](server_discovery_heartbeats.md)	
 
 * Drivers
   * [Driver Interfaces](driver_interfaces.md)
