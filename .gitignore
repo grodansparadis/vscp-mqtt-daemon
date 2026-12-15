@@ -57,3 +57,6 @@ _CPack_Packages/
 
 # Codacy tooling
 .codacy/
+
+# PDF manual made locally (docs tools/make-pdf.mjs)
+/docs/vscp-mqtt-daemon.pdf

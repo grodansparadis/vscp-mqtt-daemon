@@ -107,4 +107,9 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 -----
 Copyright (C) 2000-2026 Åke Hedman and contributors, the VSCP project - MIT license.
 
+## Manual as PDF
 
+The whole manual is available as a PDF:
+[vscp-mqtt-daemon.pdf](https://github.com/grodansparadis/vscp-mqtt-daemon/releases/download/docs-latest/vscp-mqtt-daemon.pdf) (latest, made from the docs on main).
+Every release includes the PDF manual of its own version, made by the
+**PDF manual** workflow; see [docs/tools/README.md](docs/tools/README.md).
