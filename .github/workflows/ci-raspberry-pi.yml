@@ -12,18 +12,21 @@ env:
 
 jobs:
   build:
-    name: Raspberry Pi ${{ matrix.name }}
+    # One package per Debian release: trixie (Raspberry Pi OS 13) renamed
+    # libssl3 and libcurl4 (libssl3t64, libcurl4t64), and on armhf their
+    # ABI changed (64-bit time_t), so a bookworm build does not install there
+    name: Raspberry Pi ${{ matrix.name }} (${{ matrix.debian }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        name: [arm64, armhf]
+        debian: [bookworm, trixie]
         include:
           - name: arm64
             platform: linux/arm64
-            image: debian:bookworm
           - name: armhf
             platform: linux/arm/v7
-            image: debian:bookworm
 
     steps:
       - name: Checkout
@@ -46,7 +49,7 @@ jobs:
           --platform ${{ matrix.platform }}
           -v "${{ github.workspace }}:/workspace"
           -w /workspace
-          ${{ matrix.image }}
+          debian:${{ matrix.debian }}
           bash -euxo pipefail -c "
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
@@ -83,7 +86,7 @@ jobs:
       - name: Upload Raspberry Pi artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: mqttvscpd-${{ env.VSCPD_VERSION }}-raspberry-pi-${{ matrix.name }}
+          name: mqttvscpd-${{ env.VSCPD_VERSION }}-raspberry-pi-${{ matrix.name }}-${{ matrix.debian }}
           if-no-files-found: error
           path: |
             *.deb

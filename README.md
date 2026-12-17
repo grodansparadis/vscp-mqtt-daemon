@@ -73,7 +73,7 @@ Default generators are:
 
 ### Raspberry Pi
 
-Raspberry Pi OS (or old Rasspian) can be 64-bit or 32-bit. We supply a binary for both as arm64 and armhf
+Raspberry Pi OS (or old Rasspian) can be 64-bit or 32-bit. We supply a binary for both as arm64 and armhf, for each Raspberry Pi OS release: take the `_trixie` package for Raspberry Pi OS 13 and `_bookworm` for 12. `cat /etc/os-release` shows the release (`VERSION_CODENAME`). Trixie renamed the OpenSSL and curl library packages (`libssl3t64`, `libcurl4t64`), so a bookworm package stops with "Depends: libssl3 but it is not installable" on trixie.
 
 ARMHF stands for "ARM hard float", and is the name given to a Debian port for ARM processors (armv7+) that have hardware floating point support, which is found on most modern 32-bit ARM boards. ARM64 (also known as AArch64) is the 64-bit extension of the ARM architecture. Raspberry Pi unveiled the beta of its 64-bit version of its Debian-based OS alongside its then new 8GB Raspberry Pi 4 in mid-2020, and is now gradually becoming more commonplace.
 

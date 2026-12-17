@@ -7,6 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Raspberry Pi packages for both Debian releases: `_bookworm` and `_trixie` (Raspberry Pi OS 13). The armhf package did not install on trixie: trixie renamed libssl3 and libcurl4 (libssl3t64, libcurl4t64), and on 32-bit ARM they are not compatible with the old ones. CI builds each architecture in a bookworm and a trixie container
 ## v26.12.128 - 2026-12-17
 
 - Build against vscp dedd2a08b (was 1071f20f5). Fixes the MQTT connection: the clean-session flag and the last-will QoS and retain flags were never set unless they were in the configuration, so without "bcleansession" the CONNECT packet now and then had random flag bits and the broker refused it ("Invalid Will QoS"). Clean session now defaults to false, as documented. Also brings the newer class and type definitions and the vscp TCP client and MDF fixes
