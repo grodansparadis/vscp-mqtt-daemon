@@ -7,6 +7,10 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+## v26.12.128 - 2026-12-17
+
+- Build against vscp dedd2a08b (was 1071f20f5). Fixes the MQTT connection: the clean-session flag and the last-will QoS and retain flags were never set unless they were in the configuration, so without "bcleansession" the CONNECT packet now and then had random flag bits and the broker refused it ("Invalid Will QoS"). Clean session now defaults to false, as documented. Also brings the newer class and type definitions and the vscp TCP client and MDF fixes
+
 ## v26.12.126 - 2026-12-17
 
 - The database code (class and type tokens, the main database with the discovery table) is the same as in the VSCP daemon (src/vscp_database.*), so both daemons can share /var/lib/vscp/vscp.sqlite3 at the same time: tables are created if they are missing, a busy timeout waits for the other daemon, and a node the other daemon recorded is not added twice. The daemon starts also when the main database cannot be created. The package keeps the class and type database in /usr/share/mqttvscp/database and installs it in /var/lib/vscp unless a newer one is there (a file there owned by both packages would make them conflict)
