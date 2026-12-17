@@ -94,11 +94,25 @@ fix_permissions() {
   chmod 755 /var/log/vscp
 }
 
+# The databases moved from /var/lib/vscp/mqttvscpd to /var/lib/vscp (shared
+# with vscpd). On an upgrade, offer to move them and update the
+# configuration; the script asks first and does nothing without a terminal.
+move_databases() {
+  if [ -x /usr/sbin/mqttvscpd-move-databases ] && [ -f /etc/vscp/mqttvscpd.json ]; then
+    if [ "${DEBIAN_FRONTEND:-}" != "noninteractive" ] && [ -t 0 ]; then
+      /usr/sbin/mqttvscpd-move-databases -n || true
+    else
+      /usr/sbin/mqttvscpd-move-databases -n </dev/null || true
+    fi
+  fi
+}
+
 case "$1" in
 	configure)
 		setup_vscp_config
 		setup_vscpd_user
 		fix_permissions
+		move_databases
 	;;
 
 	abort-upgrade|abort-remove|abort-deconfigure)

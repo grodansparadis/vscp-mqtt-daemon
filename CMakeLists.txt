@@ -157,18 +157,23 @@ if(WIN32)
     set(MQTTVSCPD_CERTS_DIR certs)
     set(MQTTVSCPD_DATA_ROOT share/mqttvscp)
     set(MQTTVSCPD_STATE_DIR data)
+    set(MQTTVSCPD_DB_DIR data)
 elseif(APPLE)
     set(MQTTVSCPD_RUNTIME_DESTINATION ${CMAKE_INSTALL_SBINDIR})
     set(MQTTVSCPD_CONFIG_DIR ${CMAKE_INSTALL_SYSCONFDIR}/vscp)
     set(MQTTVSCPD_CERTS_DIR ${MQTTVSCPD_CONFIG_DIR}/certs)
     set(MQTTVSCPD_DATA_ROOT ${CMAKE_INSTALL_DATADIR}/mqttvscp)
     set(MQTTVSCPD_STATE_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp/mqttvscpd)
+    # The databases are shared with the VSCP daemon (vscpd)
+    set(MQTTVSCPD_DB_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp)
 else()
     set(MQTTVSCPD_RUNTIME_DESTINATION ${CMAKE_INSTALL_SBINDIR})
     set(MQTTVSCPD_CONFIG_DIR ${CMAKE_INSTALL_SYSCONFDIR}/vscp)
     set(MQTTVSCPD_CERTS_DIR ${MQTTVSCPD_CONFIG_DIR}/certs)
     set(MQTTVSCPD_DATA_ROOT ${CMAKE_INSTALL_DATADIR}/mqttvscp)
     set(MQTTVSCPD_STATE_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp/mqttvscpd)
+    # The databases are shared with the VSCP daemon (vscpd)
+    set(MQTTVSCPD_DB_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp)
 endif()
 
 if(NOT WIN32)
@@ -177,6 +182,9 @@ if(NOT WIN32)
         resources/linux/vscp_eth_to_guid
         resources/linux/vscp_ip_to_guid
         DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(PROGRAMS
+        resources/linux/mqttvscpd-move-databases
+        DESTINATION ${CMAKE_INSTALL_SBINDIR})
 endif()
 
 install(TARGETS mqttvscpd
@@ -230,7 +238,7 @@ install(FILES
     DESTINATION ${MQTTVSCPD_DATA_ROOT})
 
 install(DIRECTORY resources/database/
-    DESTINATION ${MQTTVSCPD_STATE_DIR})
+    DESTINATION ${MQTTVSCPD_DB_DIR})
 
 install(DIRECTORY resources/certs/
     DESTINATION ${MQTTVSCPD_CERTS_DIR})

@@ -1,0 +1,151 @@
+#!/bin/sh
+#
+# mqttvscpd-move-databases
+#
+# Move the databases of the VSCP MQTT daemon to the folder that the VSCP
+# daemons share, /var/lib/vscp, and point the configuration file at them:
+#
+#   classtypedb  -> /var/lib/vscp/vscp_events.sqlite3
+#   maindb       -> /var/lib/vscp/vscp.sqlite3
+#   discoverydb  -> /var/lib/vscp/vscp.sqlite3
+#
+# Older versions kept them in /var/lib/vscp/mqttvscpd. The script shows what
+# it will do and asks before it changes anything. A copy of the configuration
+# file is kept as <file>.bak-<date>.
+#
+# Usage: mqttvscpd-move-databases [-y] [-n] [-c config-file]
+#   -y  Do not ask (answer yes)
+#   -n  Do not restart mqttvscpd afterwards (used by the package's postinst)
+#   -c  Configuration file (default /etc/vscp/mqttvscpd.json)
+#
+# Exit codes: 0 done or nothing to do or declined, 1 error.
+
+set -u
+
+CONFIG=/etc/vscp/mqttvscpd.json
+DBDIR=/var/lib/vscp
+NEW_CLASSTYPE=$DBDIR/vscp_events.sqlite3
+NEW_MAIN=$DBDIR/vscp.sqlite3
+ASSUME_YES=0
+RESTART=1
+
+while getopts "ync:h" opt; do
+  case $opt in
+    y) ASSUME_YES=1 ;;
+    n) RESTART=0 ;;
+    c) CONFIG=$OPTARG ;;
+    *) sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+
+if [ ! -f "$CONFIG" ]; then
+  echo "mqttvscpd-move-databases: no configuration file $CONFIG, nothing to do."
+  exit 0
+fi
+
+# Value of a top level "key": "value" entry in the JSON configuration
+get_value() {
+  sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$CONFIG" | head -n 1
+}
+
+OLD_CLASSTYPE=$(get_value classtypedb)
+OLD_MAIN=$(get_value maindb)
+OLD_DISCOVERY=$(get_value discoverydb)
+
+if [ "$OLD_CLASSTYPE" = "$NEW_CLASSTYPE" ] && [ "$OLD_MAIN" = "$NEW_MAIN" ] &&
+   { [ -z "$OLD_DISCOVERY" ] || [ "$OLD_DISCOVERY" = "$NEW_MAIN" ]; }; then
+  exit 0   # Already moved
+fi
+
+echo
+echo "The VSCP MQTT daemon now keeps its databases in $DBDIR, shared with the"
+echo "VSCP daemon. $CONFIG uses:"
+echo
+echo "  classtypedb  $OLD_CLASSTYPE"
+echo "  maindb       $OLD_MAIN"
+[ -n "$OLD_DISCOVERY" ] && echo "  discoverydb  $OLD_DISCOVERY"
+echo
+echo "This script will:"
+if [ "$OLD_CLASSTYPE" != "$NEW_CLASSTYPE" ]; then
+  if [ -f "$NEW_CLASSTYPE" ]; then
+    echo "  - use the class and type database already in $NEW_CLASSTYPE"
+    [ -f "$OLD_CLASSTYPE" ] && echo "    (the old copy $OLD_CLASSTYPE is left where it is)"
+  elif [ -f "$OLD_CLASSTYPE" ]; then
+    echo "  - move $OLD_CLASSTYPE to $NEW_CLASSTYPE"
+  fi
+fi
+if [ "$OLD_MAIN" != "$NEW_MAIN" ]; then
+  if [ -f "$NEW_MAIN" ]; then
+    echo "  - use the main database already in $NEW_MAIN"
+    [ -f "$OLD_MAIN" ] && echo "    (the old copy $OLD_MAIN is left where it is)"
+  elif [ -f "$OLD_MAIN" ]; then
+    echo "  - move $OLD_MAIN to $NEW_MAIN"
+  else
+    echo "  - let mqttvscpd create the main database in $NEW_MAIN"
+  fi
+fi
+echo "  - set classtypedb, maindb and discoverydb in $CONFIG to the new paths"
+echo "    (a copy of the file is kept as $CONFIG.bak-<date>)"
+echo
+
+if [ $ASSUME_YES -eq 0 ]; then
+  if [ ! -t 0 ]; then
+    echo "Not asked (no terminal). Run 'sudo mqttvscpd-move-databases' to do it."
+    exit 0
+  fi
+  printf "Move the databases and update the configuration? [y/N] "
+  read -r answer
+  case $answer in
+    y|Y|yes|YES|Yes) ;;
+    *) echo "Nothing changed. Run 'sudo mqttvscpd-move-databases' to do it later."; exit 0 ;;
+  esac
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "mqttvscpd-move-databases: must be run as root (sudo)." >&2
+  exit 1
+fi
+
+# Stop the daemon while its database files are moved
+WAS_ACTIVE=0
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mqttvscpd 2>/dev/null; then
+  WAS_ACTIVE=1
+  systemctl stop mqttvscpd || true
+fi
+
+mkdir -p "$DBDIR" || exit 1
+
+move_db() {
+  # $1 old path, $2 new path
+  if [ "$1" != "$2" ] && [ -f "$1" ] && [ ! -f "$2" ]; then
+    mv "$1" "$2" || { echo "Failed to move $1 to $2" >&2; return 1; }
+    echo "Moved $1 to $2"
+  fi
+  if [ -f "$2" ] && getent passwd vscp >/dev/null 2>&1; then
+    chown vscp:vscp "$2" || true
+  fi
+  return 0
+}
+
+move_db "$OLD_CLASSTYPE" "$NEW_CLASSTYPE" || exit 1
+move_db "$OLD_MAIN" "$NEW_MAIN" || exit 1
+if [ -n "$OLD_DISCOVERY" ] && [ "$OLD_DISCOVERY" != "$OLD_MAIN" ]; then
+  move_db "$OLD_DISCOVERY" "$NEW_MAIN" || exit 1
+fi
+# The daemon creates the main database, so the folder must be writable for it
+getent passwd vscp >/dev/null 2>&1 && chown vscp:vscp "$DBDIR"
+
+BACKUP="$CONFIG.bak-$(date +%Y%m%d%H%M%S)"
+cp -p "$CONFIG" "$BACKUP" || exit 1
+sed -i \
+  -e "s|^\([[:space:]]*\"classtypedb\"[[:space:]]*:[[:space:]]*\"\)[^\"]*\"|\1$NEW_CLASSTYPE\"|" \
+  -e "s|^\([[:space:]]*\"maindb\"[[:space:]]*:[[:space:]]*\"\)[^\"]*\"|\1$NEW_MAIN\"|" \
+  -e "s|^\([[:space:]]*\"discoverydb\"[[:space:]]*:[[:space:]]*\"\)[^\"]*\"|\1$NEW_MAIN\"|" \
+  "$CONFIG" || exit 1
+echo "Updated $CONFIG (the old file is $BACKUP)"
+
+if [ $WAS_ACTIVE -eq 1 ] && [ $RESTART -eq 1 ]; then
+  systemctl start mqttvscpd || true
+fi
+
+exit 0

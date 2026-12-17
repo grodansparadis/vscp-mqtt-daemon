@@ -295,7 +295,9 @@ CControlObject::CControlObject()
   m_strServerName = "VSCP MQTT daemon";
   m_rootFolder    = "/var/lib/vscp/mqttvscpd/";
 
-  m_pathClassTypeDefinitionDb = "/var/lib/vscp/mqttvscpd/vscp_events.sqlite3";
+  // Databases shared with the VSCP daemon (vscpd)
+  m_pathClassTypeDefinitionDb = "/var/lib/vscp/vscp_events.sqlite3";
+  m_pathMainDb                = "/var/lib/vscp/vscp.sqlite3";
 
   // Logging defaults
   m_bEnableFileLog   = false;

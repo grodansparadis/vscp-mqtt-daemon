@@ -2,8 +2,8 @@
     "runasuser" : "",		
     "guid" : "FF:FF:FF:FF:FF:FF:FF:F5:00:00:00:00:00:00:00:01",
     "servername" : "The VSCP MQTT daemon on fluorine",
-    "classtypedb" : "/var/lib/vscp/mqttvscpd/vscp_events.sqlite3",
-    "maindb" : "/var/lib/vscp/mqttvscpd/vscp.sqlite3",
+    "classtypedb" : "/var/lib/vscp/vscp_events.sqlite3",
+    "maindb" : "/var/lib/vscp/vscp.sqlite3",
     "vscpkey" : "/var/vscp/vscp.key",
     "logging" : {
         "file-enable-log": true,

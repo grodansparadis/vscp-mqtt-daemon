@@ -7,6 +7,9 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- The databases are in /var/lib/vscp, shared with the VSCP daemon (classtypedb /var/lib/vscp/vscp_events.sqlite3, maindb and discoverydb /var/lib/vscp/vscp.sqlite3); they were in /var/lib/vscp/mqttvscpd. New script mqttvscpd-move-databases moves existing databases and updates /etc/vscp/mqttvscpd.json after asking (a copy of the file is kept); the Debian package runs it on upgrade when it can ask
+- Docs: daemon names and paths that read "mqttmqttvscpd::" and "mqttvscpd:.json" are fixed
+
 ## v26.12.109 - 2026-12-01
 
 - Build against vscp v26.12.1.3 (was d75d4f5c6). For the daemon this means among others: the `zone` in the JSON measurement block of CLASS2.MEASUREMENT_STR/FLOAT events is data byte 1 (it was the subzone), and floating point measurement values are read and written MSB first, as the specification says
