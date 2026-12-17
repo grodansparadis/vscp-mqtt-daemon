@@ -30,6 +30,7 @@
 #define CONTROLOBJECT_H__INCLUDED_
 
 #include <sqlite3.h>
+#include "vscp_database.h"
 
 #include <devicelist.h>
 #include <mqtt.h>
@@ -259,12 +260,12 @@ public:
       Set empty to disable functionality
   */
   std::string m_pathMainDb;
-  sqlite3 *m_db_vscp_daemon;
 
-  std::map<std::string, std::string> m_map_discoveryGuidToName; // key = GUID, value = name
+  /// The main database and the known (discovered) nodes. Shared with vscpd.
+  CVscpDatabase m_vscpdb;
 
-  // Protects m_map_discoveryGuidToName, discovery db writes and discovery publish.
-  // discovery() is called concurrently from all device threads.
+  // Serialises discovery publishing; discovery() is called concurrently
+  // from all device threads.
   pthread_mutex_t m_mutex_discovery;
 
   //**************************************************************************

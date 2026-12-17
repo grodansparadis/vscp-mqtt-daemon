@@ -86,6 +86,7 @@ endif()
 
 set(MQTTVSCPD_SOURCES
     src/controlobject.cpp
+    src/vscp_database.cpp
     src/devicelist.cpp
     src/devicethread.cpp
     src/mqttvscpd.cpp)
@@ -157,23 +158,18 @@ if(WIN32)
     set(MQTTVSCPD_CERTS_DIR certs)
     set(MQTTVSCPD_DATA_ROOT share/mqttvscp)
     set(MQTTVSCPD_STATE_DIR data)
-    set(MQTTVSCPD_DB_DIR data)
 elseif(APPLE)
     set(MQTTVSCPD_RUNTIME_DESTINATION ${CMAKE_INSTALL_SBINDIR})
     set(MQTTVSCPD_CONFIG_DIR ${CMAKE_INSTALL_SYSCONFDIR}/vscp)
     set(MQTTVSCPD_CERTS_DIR ${MQTTVSCPD_CONFIG_DIR}/certs)
     set(MQTTVSCPD_DATA_ROOT ${CMAKE_INSTALL_DATADIR}/mqttvscp)
     set(MQTTVSCPD_STATE_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp/mqttvscpd)
-    # The databases are shared with the VSCP daemon (vscpd)
-    set(MQTTVSCPD_DB_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp)
 else()
     set(MQTTVSCPD_RUNTIME_DESTINATION ${CMAKE_INSTALL_SBINDIR})
     set(MQTTVSCPD_CONFIG_DIR ${CMAKE_INSTALL_SYSCONFDIR}/vscp)
     set(MQTTVSCPD_CERTS_DIR ${MQTTVSCPD_CONFIG_DIR}/certs)
     set(MQTTVSCPD_DATA_ROOT ${CMAKE_INSTALL_DATADIR}/mqttvscp)
     set(MQTTVSCPD_STATE_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp/mqttvscpd)
-    # The databases are shared with the VSCP daemon (vscpd)
-    set(MQTTVSCPD_DB_DIR ${CMAKE_INSTALL_LOCALSTATEDIR}/lib/vscp)
 endif()
 
 if(NOT WIN32)
@@ -237,8 +233,11 @@ install(FILES
     resources/README-certs
     DESTINATION ${MQTTVSCPD_DATA_ROOT})
 
+# The package scripts copy the class and type database to /var/lib/vscp,
+# where mqttvscpd and vscpd share it (a file there owned by two packages
+# would make them conflict).
 install(DIRECTORY resources/database/
-    DESTINATION ${MQTTVSCPD_DB_DIR})
+    DESTINATION ${MQTTVSCPD_DATA_ROOT}/database)
 
 install(DIRECTORY resources/certs/
     DESTINATION ${MQTTVSCPD_CERTS_DIR})

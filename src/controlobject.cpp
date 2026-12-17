@@ -276,7 +276,6 @@ CControlObject::CControlObject()
 {
   m_bQuit = false;
 
-  m_db_vscp_daemon = nullptr;
 
   {
     spdlog::debug("ControlObject: Starting the vscpd daemon");
@@ -296,8 +295,8 @@ CControlObject::CControlObject()
   m_rootFolder    = "/var/lib/vscp/mqttvscpd/";
 
   // Databases shared with the VSCP daemon (vscpd)
-  m_pathClassTypeDefinitionDb = "/var/lib/vscp/vscp_events.sqlite3";
-  m_pathMainDb                = "/var/lib/vscp/vscp.sqlite3";
+  m_pathClassTypeDefinitionDb = VSCP_DEFAULT_CLASSTYPE_DB;
+  m_pathMainDb                = VSCP_DEFAULT_MAIN_DB;
 
   // Logging defaults
   m_bEnableFileLog   = false;
@@ -369,10 +368,7 @@ CControlObject::~CControlObject()
     spdlog::debug("controlobject:  Cleaning up");
 
   // Close the daemon database if open
-  if (nullptr != m_db_vscp_daemon) {
-    sqlite3_close(m_db_vscp_daemon);
-    m_db_vscp_daemon = nullptr;
-  }
+  m_vscpdb.close();
 
   if (0 != pthread_mutex_destroy(&m_mutex_DeviceList)) {
     spdlog::error("controlobject:  Unable to destroy m_mutex_DeviceList");
@@ -544,180 +540,14 @@ CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
     return false;
   }
 
-  // Read in class/type info if available
-  if (m_pathClassTypeDefinitionDb.length()) {
-
-    int rv;
-
-    sqlite3 *db_vscp_classtype;
-    if (SQLITE_OK == sqlite3_open(m_pathClassTypeDefinitionDb.c_str(), &db_vscp_classtype)) {
-
-      // * * *   C L A S S E S   * * *
-
-      sqlite3_stmt *ppStmt;
-      if (SQLITE_OK !=
-          (rv = sqlite3_prepare(db_vscp_classtype, "SELECT class,name,token from vscp_class", -1, &ppStmt, NULL))) {
-        spdlog::error("Failed to prepare class fetch from class & type database. rv={0} {1}",
-                      rv,
-                      sqlite3_errmsg(db_vscp_classtype));
-      }
-      else {
-        while (SQLITE_ROW == sqlite3_step(ppStmt)) {
-          uint16_t vscp_class              = (uint16_t) sqlite3_column_int(ppStmt, 0);
-          std::string name                 = (const char *) sqlite3_column_text(ppStmt, 1);
-          std::string token                = (const char *) sqlite3_column_text(ppStmt, 2);
-          m_map_class_id2Token[vscp_class] = token;
-          spdlog::debug("Class = {} - ", m_map_class_id2Token[vscp_class]);
-          m_map_class_token2Id[token] = vscp_class;
-          spdlog::debug("Id = {}", m_map_class_token2Id[token]);
-        }
-        sqlite3_finalize(ppStmt);
-      }
-
-      // * * *   T Y P E S   * * *
-
-      if (SQLITE_OK !=
-          (rv =
-             sqlite3_prepare(db_vscp_classtype, "SELECT type,link_to_class,token from vscp_type", -1, &ppStmt, NULL))) {
-        spdlog::error("Failed to prepare type fetch from class & type database. rv={0} {1}",
-                      rv,
-                      sqlite3_errmsg(db_vscp_classtype));
-      }
-      else {
-        while (SQLITE_ROW == sqlite3_step(ppStmt)) {
-          uint16_t vscp_type                                     = (uint16_t) sqlite3_column_int(ppStmt, 0);
-          uint16_t link_to_class                                 = (uint16_t) sqlite3_column_int(ppStmt, 1);
-          std::string token                                      = (const char *) sqlite3_column_text(ppStmt, 2);
-          m_map_type_id2Token[(link_to_class << 16) + vscp_type] = token;
-          spdlog::trace("[Types] Token = {} ", m_map_type_id2Token[(link_to_class << 16) + vscp_type]);
-          m_map_type_token2Id[token] = (link_to_class << 16) + vscp_type;
-          spdlog::trace("[Types] Id = {}", m_map_type_token2Id[token]);
-        }
-        sqlite3_finalize(ppStmt);
-      }
-      sqlite3_close(db_vscp_classtype);
-    }
-    else {
-      spdlog::error("controlobject:  Failed to open VSCP class & type definition database {}. [{}]",
-                    m_pathClassTypeDefinitionDb,
-                    sqlite3_errmsg(db_vscp_classtype));
-      // A handle is allocated even on open failure and must be closed
-      sqlite3_close(db_vscp_classtype);
-    }
-  }
-
-  // Open the discovery database (create if not available)
-  if (m_pathMainDb.length()) {
-
-    int rv;
-
-    // If file does not exist. Create it and tables and indexes
-    if (vscp_fileExists(m_pathMainDb)) {
-
-      if (SQLITE_OK != sqlite3_open(m_pathMainDb.c_str(), &m_db_vscp_daemon)) {
-
-        // Failed to open/create the database file
-        spdlog::error("controlobject:  VSCP MQTT daemon database could not be opened/created. - Path={} error={}",
-                      m_pathMainDb,
-                      sqlite3_errmsg(m_db_vscp_daemon));
-        sqlite3_close(m_db_vscp_daemon);
-        m_db_vscp_daemon = NULL;
-      }
-      else {
-
-        // Read in discovered nodes to in memory map
-
-        sqlite3_stmt *ppStmt;
-        if (SQLITE_OK !=
-            (rv = sqlite3_prepare(m_db_vscp_daemon, "SELECT guid,name from discovery", -1, &ppStmt, NULL))) {
-          spdlog::error("Failed to prepare discovery node fetch. rv={0} {1}", rv, sqlite3_errmsg(m_db_vscp_daemon));
-        }
-        else {
-          while (SQLITE_ROW == sqlite3_step(ppStmt)) {
-            std::string guid                = (const char *) sqlite3_column_text(ppStmt, 0);
-            std::string name                = (const char *) sqlite3_column_text(ppStmt, 1);
-            m_map_discoveryGuidToName[guid] = name;
-            spdlog::info("controlobject: Read in discovered nodes: guid={} - name={} ", guid, name);
-          }
-
-          sqlite3_finalize(ppStmt);
-        }
-      }
-    }
-    else {
-
-      // Database does not exist. Must be created
-      if (SQLITE_OK != sqlite3_open(m_pathMainDb.c_str(), &m_db_vscp_daemon)) {
-        // Failed to open/create the database file
-        spdlog::error(
-          "controlobject:  VSCP MQTT daemon database could not be opened/created (check access rights). - Path={} error={}",
-          m_pathMainDb,
-          sqlite3_errmsg(m_db_vscp_daemon));
-        sqlite3_close(m_db_vscp_daemon);
-        m_db_vscp_daemon = NULL;
-        return false;
-      }
-
-      // We will try to create it
-      spdlog::info("controlobject:  Will try to create VSCP MQTT daemon database here {}.", m_pathMainDb);
-
-      // Create settings db
-      char *pErrMsg = 0;
-      const char *psql;
-
-      psql = "CREATE TABLE \"discovery\" (                          \
-                \"id\"	INTEGER PRIMARY KEY AUTOINCREMENT UNIQUE,   \
-                \"date\"	TEXT,                                     \
-                \"guid\"	TEXT UNIQUE,                              \
-                \"name\"	TEXT,                                     \
-                \"description\"	TEXT                                \
-                );";
-
-      if (SQLITE_OK != sqlite3_exec(m_db_vscp_daemon, psql, NULL, NULL, &pErrMsg)) {
-        spdlog::error("controlobject:  Creation of the VSCP MQTT daemon database failed with message {}", pErrMsg);
-        sqlite3_free(pErrMsg);
-        return false;
-      }
-
-      psql = "CREATE INDEX \"idxguid\" ON \"discovery\" (\"guid\")";
-
-      if (SQLITE_OK != sqlite3_exec(m_db_vscp_daemon, psql, NULL, NULL, &pErrMsg)) {
-        spdlog::error("controlobject:  Creation of the VSCP MQTT daemon database index idxguid failed with message {}", pErrMsg);
-        sqlite3_free(pErrMsg);
-        return false;
-      }
-
-      psql = "CREATE INDEX \"idxname\" ON \"discovery\" (\"name\")";
-
-      if (SQLITE_OK != sqlite3_exec(m_db_vscp_daemon, psql, NULL, NULL, &pErrMsg)) {
-        spdlog::error("controlobject:  Creation of the VSCP MQTT daemon database index idxname failed with message {}", pErrMsg);
-        sqlite3_free(pErrMsg);
-        return false;
-      }
-
-      // Add the daemon as the first database entry
-
-      std::string sql = "INSERT INTO \"discovery\" (date, guid, name, description ) VALUES (";
-      time_t now;
-      char buf[50];
-      time(&now);
-      vscp_getISOTimeString(buf, sizeof(buf), &now);
-      sql += "'";
-      sql += buf;
-      sql += "','";
-      sql += m_guid.getAsString();
-      sql += "','local-vscp-daemon','The local VSCP MQTT Daemon');";
-
-      if (SQLITE_OK != sqlite3_exec(m_db_vscp_daemon, sql.c_str(), NULL, NULL, &pErrMsg)) {
-        spdlog::error("controlobject:  Creation of the VSCP database index idxname failed with message {}", pErrMsg);
-        sqlite3_free(pErrMsg);
-        return false;
-      }
-
-      // Add local host to in memory map
-      m_map_discoveryGuidToName[m_guid.getAsString()] = m_strServerName;
-    }
-  }
+  // Class/type tokens and the main database (discovery), shared with vscpd.
+  // Neither is required to run.
+  CVscpDatabase::loadClassTypes(m_pathClassTypeDefinitionDb,
+                                m_map_class_id2Token,
+                                m_map_class_token2Id,
+                                m_map_type_id2Token,
+                                m_map_type_token2Id);
+  m_vscpdb.openMainDb(m_pathMainDb, m_guid.getAsString(), "local-vscp-daemon", "The local VSCP MQTT Daemon");
 
   return true;
 }
@@ -1269,37 +1099,22 @@ CControlObject::discovery(vscpEvent *pev)
   }
 
   // If not used - skip out
-  if (nullptr == m_db_vscp_daemon) {
+  if (!m_vscpdb.isOpen()) {
     return;
   }
 
-  char *pErrMsg = 0;
   cguid guid(pev->GUID);
+  std::string isoTime;
 
-  // Called from all device threads - serialize map/db/publish access
+  // Only a node that is new to the discovery table is published
+  if (1 != m_vscpdb.discover(guid.getAsString(), isoTime)) {
+    return;
+  }
+
+  // Called from all device threads - serialize publish access
   pthread_mutex_lock(&m_mutex_discovery);
-
-  if (m_map_discoveryGuidToName.end() == m_map_discoveryGuidToName.find(guid.getAsString())) {
-
-    // Add the daemon as the first database entry
-
-    std::string sql = "INSERT INTO \"discovery\" (date, guid, name, description ) VALUES (";
-    time_t now;
-    char buf[50];
-    time(&now);
-    vscp_getISOTimeString(buf, sizeof(buf), &now);
-    sql += "'";
-    sql += buf;
-    sql += "','";
-    sql += guid.getAsString();
-    sql += "','discovered','');";
-
-    if (SQLITE_OK != sqlite3_exec(m_db_vscp_daemon, sql.c_str(), NULL, NULL, &pErrMsg)) {
-      spdlog::info("Failed to add discovery record [{}] Error msg: {}", sql, pErrMsg);
-      sqlite3_free(pErrMsg);
-      pthread_mutex_unlock(&m_mutex_discovery);
-      return;
-    }
+  {
+    const char *buf = isoTime.c_str();
 
     // Publish on discovery topic
     // Fix publish topics
@@ -1323,8 +1138,6 @@ CControlObject::discovery(vscpEvent *pev)
       spdlog::error("Failed to publish VSCP MQTT daemon discovery. error={0} {1}", rv, mosquitto_strerror(rv));
     }
 
-    // Add local host to in memory map
-    m_map_discoveryGuidToName[guid.getAsString()] = "Discovered";
   }
 
   pthread_mutex_unlock(&m_mutex_discovery);

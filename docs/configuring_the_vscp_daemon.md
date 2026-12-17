@@ -267,9 +267,15 @@ sudo wget https://www.vscp.org/events/vscp_events.sqlite3
 ```
 
 ### maindb :id=config-general-maindb
-THis is the main database file for the VSCP MQTT daemon. It's main content is the discovery database which is used to collect information about nodes in the system. 
+The path to the main database of the daemon, an SQLite file. **Default:** `/var/lib/vscp/vscp.sqlite3`. The daemon creates it if it is missing, so the folder must be writable for the user the daemon runs as. Leave it empty to turn discovery off.
 
-This entry must point to a named file in a location that is writable (default is _/var/lib/vscp/vscp.sqlite3_)
+It holds the **discovery** table: every node (GUID) the daemon has seen in an event, with the time it was first seen, and the daemons themselves. A new node is published on the discovery topic. Look at it with
+
+```bash
+sqlite3 /var/lib/vscp/vscp.sqlite3 "SELECT date,guid,name,description FROM discovery"
+```
+
+The VSCP MQTT daemon and the [VSCP daemon](https://github.com/grodansparadis/vscp-tcpip-daemon) share the file and its discovery table, and do the same with it: a node either daemon sees is known to both. They can run at the same time.
 
 The databases are kept in _/var/lib/vscp_, where the VSCP daemon (vscpd) and the VSCP MQTT daemon share them. Versions before 2026-12 kept them in _/var/lib/vscp/mqttvscpd_. To move them there and update the configuration file, run
 
