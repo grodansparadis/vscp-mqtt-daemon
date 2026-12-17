@@ -782,7 +782,7 @@ CControlObject::init_mqtt()
 
   // Connect to server
   if (VSCP_ERROR_SUCCESS != m_mqttClient.connect()) {
-    spdlog::error("Failed to connect to MQTT client {0} {1}.");
+    spdlog::error("Failed to connect to the MQTT broker. Check the host, port and credentials in the mqtt section of the configuration.");
     return false;
   }
 
@@ -1630,7 +1630,7 @@ CControlObject::getMacAddress(cguid &guid)
   if (0 == ioctl(fd, SIOCGIFHWADDR, &s)) {
 
     // ptr = (unsigned char *)&s.ifr_ifru.ifru_hwaddr.sa_data[0];
-    spdlog::debug("Ethernet MAC address: {0:02X]:{1:02X}:{2:02X}:{3:02X}:{4:02X}:{5:02X}",
+    spdlog::debug("Ethernet MAC address: {0:02X}:{1:02X}:{2:02X}:{3:02X}:{4:02X}:{5:02X}",
                     (uint8_t) s.ifr_addr.sa_data[0],
                     (uint8_t) s.ifr_addr.sa_data[1],
                     (uint8_t) s.ifr_addr.sa_data[2],

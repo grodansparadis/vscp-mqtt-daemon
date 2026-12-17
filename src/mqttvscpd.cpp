@@ -302,13 +302,13 @@ main(int argc, char **argv)
         break;
 
       case 'd': {
-        console->info("Debug flags=%s\n", optarg);
+        console->info("Debug flags={}", optarg);
         break;
       }
 
       case 'r':
         rootFolder = optarg;
-        console->info("Will use rootfolder = %s", rootFolder.c_str());
+        console->info("Will use rootfolder = {}", rootFolder.c_str());
         break;
 
       case 'k':
@@ -348,7 +348,7 @@ main(int argc, char **argv)
       console->warn("Writing pid file failed (access rights?).");
     }
     else {
-      console->debug("Writing pid file [/var/run/vscpd.pid] sid=%u\n", static_cast<unsigned int>(sid));
+      console->debug("Writing pid file [/var/run/vscpd.pid] sid={}", static_cast<unsigned int>(sid));
     }
   }
 #endif // WIN32
@@ -357,7 +357,7 @@ main(int argc, char **argv)
   if (chdir((const char *) rootFolder.c_str())) {
     console->warn("Failed to change dir to rootdir.");
     if (-1 == chdir("/var/lib/vscp/mqttvscpd")) {
-      console->warn("Unable to chdir to home folder [/var/lib/vscp/mqttvscpd] errno=%d", errno);
+      console->warn("Unable to chdir to home folder [/var/lib/vscp/mqttvscpd] errno={}", errno);
     }
 
     unlink("/var/run/vscpd.pid");
