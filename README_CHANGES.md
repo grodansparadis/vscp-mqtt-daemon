@@ -7,7 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
-## v26.12.124 - 2026-12-17
+## v26.12.126 - 2026-12-17
 
 - The database code (class and type tokens, the main database with the discovery table) is the same as in the VSCP daemon (src/vscp_database.*), so both daemons can share /var/lib/vscp/vscp.sqlite3 at the same time: tables are created if they are missing, a busy timeout waits for the other daemon, and a node the other daemon recorded is not added twice. The daemon starts also when the main database cannot be created. The package keeps the class and type database in /usr/share/mqttvscp/database and installs it in /var/lib/vscp unless a newer one is there (a file there owned by both packages would make them conflict)
 - The databases are in /var/lib/vscp, shared with the VSCP daemon (classtypedb /var/lib/vscp/vscp_events.sqlite3, maindb and discoverydb /var/lib/vscp/vscp.sqlite3); they were in /var/lib/vscp/mqttvscpd. New script mqttvscpd-move-databases moves existing databases and updates /etc/vscp/mqttvscpd.json after asking (a copy of the file is kept); the Debian package runs it on upgrade when it can ask

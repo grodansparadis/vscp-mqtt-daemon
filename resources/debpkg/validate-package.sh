@@ -111,6 +111,8 @@ def replace_hosts(value):
 updated = replace_hosts(config)
 updated["runasuser"] = validation_user
 updated["classtypedb"] = validation_db_path
+updated["maindb"] = validation_root + "/vscp.sqlite3"
+updated["discoverydb"] = updated["maindb"]
 
 logging = updated.setdefault("logging", {})
 if not isinstance(logging, dict):
@@ -208,7 +210,9 @@ verify_exists /etc/vscp/mqttvscpd.json
 verify_exists /etc/vscp/vscp.key
 verify_exists /etc/logrotate.d/mqttvscpd
 verify_exists /usr/lib/systemd/system/mqttvscpd.service
-verify_exists /var/lib/vscp/mqttvscpd/vscp_events.sqlite3
+# Shipped in /usr/share and copied to /var/lib/vscp (shared with vscpd)
+verify_exists /usr/share/mqttvscp/database/vscp_events.sqlite3
+verify_exists /var/lib/vscp/vscp_events.sqlite3
 
 start_and_stop_daemon
 
@@ -220,4 +224,5 @@ verify_removed /etc/vscp/vscp.key
 verify_removed /etc/logrotate.d/mqttvscpd
 verify_removed /usr/lib/systemd/system/mqttvscpd.service
 verify_removed /var/lib/vscp/mqttvscpd
+verify_removed /usr/share/mqttvscp
 verify_removed /var/log/vscp
