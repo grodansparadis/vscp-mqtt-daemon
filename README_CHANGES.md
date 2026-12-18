@@ -7,6 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Docs: install with apt from the VSCP apt repository, https://apt.vscp.org
 - CI: Debian amd64 packages for bookworm and trixie, built in Debian containers (only Ubuntu x64 packages were built before, so Debian amd64 had no package of its own)
 - README: install with apt from the VSCP apt repository, https://apt.vscp.org
 
