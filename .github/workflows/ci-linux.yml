@@ -103,3 +103,95 @@ jobs:
             build/*.tgz
             build/*.zip
             build/*.sha256
+
+  debian:
+    # Debian amd64 packages, one per release like the Raspberry Pi builds:
+    # trixie renamed libssl3 and libcurl4 (libssl3t64, libcurl4t64), so a
+    # package built on Ubuntu or bookworm does not fit every Debian release
+    name: Debian amd64 (${{ matrix.debian }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [bookworm, trixie]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set build version
+        shell: bash
+        run: bash scripts/update-version.sh
+
+      - name: Build and package
+        run: >-
+          docker run --rm
+          -v "${{ github.workspace }}:/workspace"
+          -w /workspace
+          debian:${{ matrix.debian }}
+          bash -euxo pipefail -c "
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y \
+              build-essential \
+              cmake \
+              curl \
+              file \
+              git \
+              libcurl4-openssl-dev \
+              libexpat1-dev \
+              libmosquitto-dev \
+              libsqlite3-dev \
+              libssl-dev \
+              libsystemd-dev \
+              mosquitto \
+              pandoc \
+              pkg-config \
+              python3 \
+              rpm
+            git config --global --add safe.directory /workspace
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              '-DVSCPD_PACKAGE_GENERATORS=TGZ;DEB;RPM;ZIP'
+            cmake --build build --parallel
+            cpack --config build/CPackConfig.cmake -C Release
+            deb_file=\$(find . -type f -name \"mqttvscpd*.deb\" -print -quit)
+            if [ -z \"\$deb_file\" ]; then
+              echo \"No Debian package produced\" >&2
+              exit 1
+            fi
+            bash resources/debpkg/validate-package.sh \"\$deb_file\"
+          "
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" .
+          find . build -maxdepth 1 -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' \
+               -o -name '*.tgz' -o -name '*.zip' \) -print0 2>/dev/null |
+            xargs -0 -r sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mqttvscpd-${{ env.VSCPD_VERSION }}-debian-amd64-${{ matrix.debian }}
+          if-no-files-found: error
+          path: |
+            *.deb
+            *.rpm
+            *.tar.gz
+            *.tgz
+            *.zip
+            *.sha256
+            SHA256SUMS
+            build/*.deb
+            build/*.rpm
+            build/*.tar.gz
+            build/*.tgz
+            build/*.zip
+            build/*.sha256

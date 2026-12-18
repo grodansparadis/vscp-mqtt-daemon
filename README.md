@@ -94,6 +94,11 @@ Default generators are:
 - macOS: `TGZ`
 - Windows: `ZIP` and `NSIS` when `makensis` is available
 
+CI builds Linux packages for Ubuntu 22.04 and 24.04 (x64), Debian 12 bookworm and 13
+trixie (amd64, in Debian containers), and Raspberry Pi OS bookworm and trixie (arm64
+and armhf). Take the package that matches your release: trixie renamed the OpenSSL
+and curl library packages, so a package built for another release may not install.
+
 ### Raspberry Pi
 
 Raspberry Pi OS (or old Rasspian) can be 64-bit or 32-bit. We supply a binary for both as arm64 and armhf, for each Raspberry Pi OS release: take the `_trixie` package for Raspberry Pi OS 13 and `_bookworm` for 12. `cat /etc/os-release` shows the release (`VERSION_CODENAME`). Trixie renamed the OpenSSL and curl library packages (`libssl3t64`, `libcurl4t64`), so a bookworm package stops with "Depends: libssl3 but it is not installable" on trixie.
