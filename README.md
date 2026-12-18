@@ -16,6 +16,29 @@ This repository is for the __vscp-mqtt-daemon__.  The vscp-mqtt-daemon is availa
 
 ## Install
 
+### With apt (Debian, Raspberry Pi OS, Ubuntu)
+
+Released packages are served by the signed VSCP apt repository
+[https://apt.vscp.org](https://apt.vscp.org), so `apt upgrade` brings new
+releases. The package is called `mqttvscpd`:
+
+```bash
+curl -fsSL https://apt.vscp.org/vscp-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/vscp-archive-keyring.gpg >/dev/null
+. /etc/os-release
+echo "deb [signed-by=/usr/share/keyrings/vscp-archive-keyring.gpg] https://apt.vscp.org/ $VERSION_CODENAME main" \
+  | sudo tee /etc/apt/sources.list.d/vscp.list
+sudo apt update
+sudo apt install mqttvscpd
+```
+
+The repository has bookworm and trixie (Debian and Raspberry Pi OS) and
+Ubuntu jammy and noble. See the
+[VSCP apt repository](https://github.com/grodansparadis/vscp/wiki/VSCP-apt-repository)
+wiki page for more.
+
+### Downloads
+
 Binary installs for Linux, macOS, Windows and Raspberry Pi is available under [releases](https://github.com/grodansparadis/vscp-mqtt-daemon/releases) in the repository. For older releases check the [vscp main repository](https://github.com/grodansparadis/vscp).
 
 ## Build

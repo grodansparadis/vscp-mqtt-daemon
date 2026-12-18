@@ -7,6 +7,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- README: install with apt from the VSCP apt repository, https://apt.vscp.org
+
 ## v26.12.131 - 2026-12-17
 
 - Raspberry Pi packages for both Debian releases: `_bookworm` and `_trixie` (Raspberry Pi OS 13). The armhf package did not install on trixie: trixie renamed libssl3 and libcurl4 (libssl3t64, libcurl4t64), and on 32-bit ARM they are not compatible with the old ones. CI builds each architecture in a bookworm and a trixie container
