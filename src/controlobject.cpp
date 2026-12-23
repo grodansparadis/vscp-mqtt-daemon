@@ -449,12 +449,20 @@ CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
 
   spdlog::info("starting up, console-only for now");
 
-  // File sink 
-  auto file_sink =
-    std::make_shared<spdlog::sinks::rotating_file_sink_mt>(m_path_to_log_file.c_str(), m_max_log_size, m_max_log_files);
-  file_sink->set_level(spdlog::level::trace);
-  file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%s:%#] %v");
-  logger->sinks().push_back(file_sink);
+  // File sink, if file logging is enabled. A log file that cannot be opened
+  // must not stop the daemon (spdlog throws): it then logs without it.
+  if (m_bEnableFileLog) {
+    try {
+      auto file_sink =
+        std::make_shared<spdlog::sinks::rotating_file_sink_mt>(m_path_to_log_file.c_str(), m_max_log_size, m_max_log_files);
+      file_sink->set_level(spdlog::level::trace);
+      file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%s:%#] %v");
+      logger->sinks().push_back(file_sink);
+    }
+    catch (const std::exception &ex) {
+      spdlog::error("No log file {}: {}", m_path_to_log_file, ex.what());
+    }
+  }
 
 #ifdef __linux__
   // syslog

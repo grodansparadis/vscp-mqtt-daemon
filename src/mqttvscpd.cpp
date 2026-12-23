@@ -401,18 +401,25 @@ main(int argc, char **argv)
       }
     }
 
-    auto rotating_file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(gpobj->m_path_to_log_file.c_str(),
-                                                                                     gpobj->m_max_log_size,
-                                                                                     gpobj->m_max_log_files);
+    // The file log, if it is enabled. A log file that cannot be opened must
+    // not stop the daemon (spdlog throws): it then logs to the console only.
+    std::vector<spdlog::sink_ptr> sinks{ console_sink };
+    std::string fileLogError;
     if (gpobj->m_bEnableFileLog) {
-      rotating_file_sink->set_level(gpobj->m_fileLogLevel);
-      rotating_file_sink->set_pattern(gpobj->m_fileLogPattern);
-    }
-    else {
-      rotating_file_sink->set_level(spdlog::level::off);
+      try {
+        auto rotating_file_sink =
+          std::make_shared<spdlog::sinks::rotating_file_sink_mt>(gpobj->m_path_to_log_file.c_str(),
+                                                                 gpobj->m_max_log_size,
+                                                                 gpobj->m_max_log_files);
+        rotating_file_sink->set_level(gpobj->m_fileLogLevel);
+        rotating_file_sink->set_pattern(gpobj->m_fileLogPattern);
+        sinks.push_back(rotating_file_sink);
+      }
+      catch (const std::exception &ex) {
+        fileLogError = ex.what();
+      }
     }
 
-    std::vector<spdlog::sink_ptr> sinks{ console_sink, rotating_file_sink };
     auto logger = std::make_shared<spdlog::async_logger>("logger",
                                                          sinks.begin(),
                                                          sinks.end(),
@@ -421,6 +428,12 @@ main(int argc, char **argv)
     logger->set_level(spdlog::level::trace);
     spdlog::register_logger(logger);
     spdlog::set_default_logger(logger);
+
+    if (!fileLogError.empty()) {
+      // Shown on the console even when the console log is off
+      console->error("mqttvscpd: No log file {}: {}", gpobj->m_path_to_log_file, fileLogError);
+      logger->error("No log file {}: {}", gpobj->m_path_to_log_file, fileLogError);
+    }
   }
   catch (...) {
     console->critical("mqttvscpd: Unable to start the application due to spdlog setup failure. Exiting.");
