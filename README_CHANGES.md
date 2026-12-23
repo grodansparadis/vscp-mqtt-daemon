@@ -7,7 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
-## v26.12.143 - 2026-12-23
+## v26.12.145 - 2026-12-23
 
 - Fix: a log file that cannot be opened no longer stops the daemon: it is reported, and the daemon logs without it. The log file is only opened when file logging is enabled.
 
