@@ -34,6 +34,7 @@
 #endif
 
 #include "mqtt_service.h"
+#include "mqtt_plugin.h"
 
 #include <openssl/rand.h>
 #include <spdlog/spdlog.h>
@@ -206,7 +207,10 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
   m_enabled = false;
   m_listenerConfigs.clear();
   m_bridgeConfigs.clear();
+  m_listenerAuth.clear();
+  m_pluginConfigs.clear();
   m_auth.clear();
+  m_restartOnly = restartOnlyPart(b);
 
   if (b.is_null()) {
     return true;
@@ -226,9 +230,6 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
     return false;
   }
   s.persistentClientExpiration = expiration;
-  std::string anonymousRights = "user";
-  bool usersFromConfig        = true;
-  std::string passwordFile, aclFile;
   int maxQos = s.maxQos;
   if (!getBool(b, "allow-zero-length-clientid", s.allowZeroLengthClientId, error) ||
       !getStr(b, "auto-id-prefix", s.autoIdPrefix, error) || !getNum(b, "max-keepalive", s.maxKeepalive, error) ||
@@ -252,9 +253,7 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
       !getBool(b, "persistence", m_persistence, error) ||
       !getStr(b, "persistence-file", m_persistenceFile, error) ||
       !getNum(b, "autosave-interval", m_autosaveInterval, error) ||
-      !getStr(b, "anonymous-rights", anonymousRights, error) ||
-      !getBool(b, "users-from-config", usersFromConfig, error) ||
-      !getStr(b, "password-file", passwordFile, error) || !getStr(b, "acl-file", aclFile, error)) {
+      !getBool(b, "per-listener-settings", m_perListener, error)) {
     return false;
   }
   if (maxQos < 0 || maxQos > 2) {
@@ -268,23 +267,63 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
   }
 
   // Users and access
-  bool allowAnonymous = false;
-  if (!getBool(b, "allow-anonymous", allowAnonymous, error)) {
+  if (!loadAuth(b, json(), remoteUsers, m_auth, error)) {
     return false;
   }
-  m_auth.setAllowAnonymous(allowAnonymous);
-  m_auth.setAnonymousRights(parseRights(anonymousRights));
-  if (usersFromConfig && !remoteUsers.is_null() && !m_auth.loadRemoteUsers(remoteUsers, error)) {
-    return false;
+
+  // Dynamic security and plugins
+  m_dynsecEnabled = false;
+  if (b.contains("dynamic-security")) {
+    const json &ds = b["dynamic-security"];
+    if (!ds.is_object()) {
+      error = "broker: 'dynamic-security' must be an object";
+      return false;
+    }
+    m_dynsecEnabled = true;
+    m_dynsecFile    = "/var/lib/vscp/mqttvscpd/dynamic-security.json";
+    if (!getBool(ds, "enable", m_dynsecEnabled, error) || !getStr(ds, "file", m_dynsecFile, error) ||
+        !getStr(ds, "admin-username", m_dynsecAdminUser, error) ||
+        !getStr(ds, "admin-password", m_dynsecAdminPassword, error)) {
+      return false;
+    }
   }
-  if (!passwordFile.empty() && !m_auth.loadPasswordFile(passwordFile, error)) {
-    return false;
-  }
-  if (b.contains("acl") && !m_auth.loadAclJson(b["acl"], error)) {
-    return false;
-  }
-  if (!aclFile.empty() && !m_auth.loadAclFile(aclFile, error)) {
-    return false;
+  if (b.contains("plugins")) {
+    if (!b["plugins"].is_array()) {
+      error = "broker: 'plugins' must be an array";
+      return false;
+    }
+    for (auto const &jp : b["plugins"]) {
+      PluginConfig pc;
+      std::string rights = "user";
+      if (!jp.is_object() || !getStr(jp, "path", pc.path, error) || !getStr(jp, "vscp-rights", rights, error)) {
+        if (error.empty()) {
+          error = "broker: a plugin must be an object";
+        }
+        return false;
+      }
+      if (pc.path.empty()) {
+        error = "broker: a plugin needs 'path'";
+        return false;
+      }
+      bool enable = true;
+      if (!getBool(jp, "enable", enable, error)) {
+        return false;
+      }
+      if (!enable) {
+        continue;
+      }
+      pc.rights = parseRights(rights);
+      if (jp.contains("options")) {
+        if (!jp["options"].is_object()) {
+          error = "broker: plugin 'options' must be an object";
+          return false;
+        }
+        for (auto &o : jp["options"].items()) {
+          pc.options[o.key()] = o.value().is_string() ? o.value().get<std::string>() : o.value().dump();
+        }
+      }
+      m_pluginConfigs.push_back(pc);
+    }
   }
 
   // Listeners
@@ -320,7 +359,7 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
         return false;
       }
       std::string identity = "cn";
-      if (!getStr(jl, "address", l.address, error) || !getNum(jl, "port", l.port, error) ||
+      if (!getStr(jl, "psk-hint", l.tls.pskHint, error) || !getStr(jl, "address", l.address, error) || !getNum(jl, "port", l.port, error) ||
           !getStr(jl, "path", l.wsPath, error) || !getStr(jl, "socket", l.socketPath, error) ||
           !getStr(jl, "bind-interface", l.bindInterface, error) ||
           !getBool(jl, "tcp-nodelay", l.tcpNoDelay, error) ||
@@ -339,11 +378,28 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
       if (jl.contains("tls") && !parseTls(jl["tls"], l.tls, error)) {
         return false;
       }
-      l.tls.identityField = identity;
-      if ((l.type == ListenerConfig::MQTTS || l.type == ListenerConfig::WSS) &&
-          (l.tls.certFile.empty() || l.tls.keyFile.empty())) {
-        error = "broker: a " + type + " listener needs tls.certfile and tls.keyfile";
+      if (jl.contains("tls") && !getStr(jl["tls"], "psk-hint", l.tls.pskHint, error)) {
         return false;
+      }
+      l.tls.identityField = identity;
+      if ((l.type == ListenerConfig::MQTTS || l.type == ListenerConfig::WSS) && l.tls.pskHint.empty() &&
+          (l.tls.certFile.empty() || l.tls.keyFile.empty())) {
+        error = "broker: a " + type + " listener needs tls.certfile and tls.keyfile (or a psk-hint)";
+        return false;
+      }
+      if (!l.tls.pskHint.empty() && l.type != ListenerConfig::MQTTS) {
+        error = "broker: 'psk-hint' needs an mqtts listener";
+        return false;
+      }
+      // Users and ACLs of its own
+      if (m_perListener) {
+        std::unique_ptr<AuthManager> am(new AuthManager());
+        if (!loadAuth(jl, b, remoteUsers, *am, error)) {
+          error += " (listener " + (l.settings.name.empty() ? type : l.settings.name) + ")";
+          return false;
+        }
+        l.settings.auth = am.get();
+        m_listenerAuth.push_back(std::move(am));
       }
       if (l.type == ListenerConfig::UNIX && l.socketPath.empty()) {
         error = "broker: a unix listener needs 'socket'";
@@ -375,7 +431,9 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
     m_internalListener = (int) m_listenerConfigs.size();
     m_listenerConfigs.push_back(l);
   }
-  m_internalSecret = randomSecret();
+  if (m_internalSecret.empty()) {
+    m_internalSecret = randomSecret(); // Kept over reloads
+  }
   m_auth.addInternalUser(m_internalUser, m_internalSecret, RIGHTS_ADMIN);
 
   // Bridges
@@ -386,76 +444,8 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
     }
     for (auto const &jb : b["bridges"]) {
       BridgeConfig br;
-      int version = br.protocolVersion;
-      if (!getStr(jb, "name", br.name, error) || !getStr(jb, "address", br.address, error) ||
-          !getNum(jb, "port", br.port, error) || !getNum(jb, "protocol-version", version, error) ||
-          !getStr(jb, "clientid", br.clientId, error) || !getStr(jb, "username", br.username, error) ||
-          !getStr(jb, "password", br.password, error) || !getNum(jb, "keepalive", br.keepalive, error) ||
-          !getBool(jb, "cleansession", br.cleanSession, error) ||
-          !getBool(jb, "outgoing-retain", br.outgoingRetain, error) ||
-          !getBool(jb, "notifications", br.notifications, error) ||
-          !getStr(jb, "notification-topic", br.notificationTopic, error) ||
-          !getNum(jb, "restart-timeout", br.restartTimeout, error) ||
-          !getNum(jb, "restart-timeout-max", br.restartTimeoutMax, error)) {
+      if (!parseBridge(jb, br, error)) {
         return false;
-      }
-      if (version != 31 && version != 311 && version != 5) {
-        error = "broker: bridge 'protocol-version' must be 31, 311 or 5";
-        return false;
-      }
-      br.protocolVersion = version;
-      if (br.name.empty()) {
-        br.name = br.address;
-      }
-      if (br.clientId.empty()) {
-        br.clientId = hostName() + "." + br.name;
-      }
-      if (jb.contains("tls")) {
-        const json &t = jb["tls"];
-        br.tls        = true;
-        if (!getStr(t, "cafile", br.caFile, error) || !getStr(t, "capath", br.caPath, error) ||
-            !getStr(t, "certfile", br.certFile, error) || !getStr(t, "keyfile", br.keyFile, error) ||
-            !getStr(t, "tls-version", br.tlsVersion, error) || !getStr(t, "ciphers", br.ciphers, error) ||
-            !getBool(t, "insecure", br.insecure, error)) {
-          return false;
-        }
-      }
-      if (!jb.contains("topics") || !jb["topics"].is_array() || jb["topics"].empty()) {
-        error = "broker: bridge " + br.name + " needs 'topics'";
-        return false;
-      }
-      for (auto const &jt : jb["topics"]) {
-        BridgeTopic t;
-        std::string dir = jt.value("direction", "out");
-        if (dir == "out") {
-          t.direction = BridgeTopic::DIR_OUT;
-        }
-        else if (dir == "in") {
-          t.direction = BridgeTopic::DIR_IN;
-        }
-        else if (dir == "both") {
-          t.direction = BridgeTopic::DIR_BOTH;
-        }
-        else {
-          error = "broker: bridge topic 'direction' must be in, out or both";
-          return false;
-        }
-        int qos = 0;
-        if (!getStr(jt, "pattern", t.pattern, error) || !getNum(jt, "qos", qos, error) ||
-            !getStr(jt, "local-prefix", t.localPrefix, error) ||
-            !getStr(jt, "remote-prefix", t.remotePrefix, error)) {
-          return false;
-        }
-        if (t.pattern.empty()) {
-          t.pattern = "#";
-        }
-        if (qos < 0 || qos > 2 || !isValidTopicFilter(t.localPrefix + t.pattern) ||
-            !isValidTopicFilter(t.remotePrefix + t.pattern)) {
-          error = "broker: bad bridge topic '" + t.pattern + "'";
-          return false;
-        }
-        t.qos = (uint8_t) qos;
-        br.topics.push_back(t);
       }
       m_bridgeConfigs.push_back(br);
     }
@@ -464,6 +454,264 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
   if (m_persistence && m_persistenceFile.empty()) {
     m_persistenceFile = "/var/lib/vscp/mqttvscpd/broker.json";
   }
+  return true;
+}
+
+json
+BrokerService::restartOnlyPart(const json &b)
+{
+  if (!b.is_object()) {
+    return b;
+  }
+  json j = b;
+  for (auto key : { "allow-anonymous", "anonymous-rights", "users-from-config", "password-file", "acl", "acl-file",
+                    "psk-file" }) {
+    j.erase(key);
+  }
+  if (j.contains("listeners") && j["listeners"].is_array()) {
+    for (auto &l : j["listeners"]) {
+      for (auto key : { "allow-anonymous", "anonymous-rights", "users-from-config", "password-file", "acl",
+                        "acl-file", "psk-file" }) {
+        if (l.is_object()) {
+          l.erase(key);
+        }
+      }
+    }
+  }
+  return j;
+}
+
+bool
+BrokerService::loadAuth(const json &primary,
+                        const json &fallback,
+                        const json &remoteUsers,
+                        AuthManager &am,
+                        std::string &error)
+{
+  // A key of the listener, else of the broker
+  auto pick = [&](const char *key) -> json {
+    if (primary.is_object() && primary.contains(key)) {
+      return primary[key];
+    }
+    if (fallback.is_object() && fallback.contains(key)) {
+      return fallback[key];
+    }
+    return json();
+  };
+  json j               = json::object();
+  for (auto key : { "allow-anonymous", "anonymous-rights", "users-from-config", "password-file", "acl", "acl-file",
+                    "psk-file" }) {
+    json v = pick(key);
+    if (!v.is_null()) {
+      j[key] = v;
+    }
+  }
+  bool allowAnonymous         = false;
+  bool usersFromConfig        = true;
+  std::string anonymousRights = "user";
+  std::string passwordFile, aclFile, pskFile;
+  if (!getBool(j, "allow-anonymous", allowAnonymous, error) ||
+      !getStr(j, "anonymous-rights", anonymousRights, error) ||
+      !getBool(j, "users-from-config", usersFromConfig, error) ||
+      !getStr(j, "password-file", passwordFile, error) || !getStr(j, "acl-file", aclFile, error) ||
+      !getStr(j, "psk-file", pskFile, error)) {
+    return false;
+  }
+  am.setAllowAnonymous(allowAnonymous);
+  am.setAnonymousRights(parseRights(anonymousRights));
+  if (usersFromConfig && !remoteUsers.is_null() && !am.loadRemoteUsers(remoteUsers, error)) {
+    return false;
+  }
+  if (!passwordFile.empty() && !am.loadPasswordFile(passwordFile, error)) {
+    return false;
+  }
+  if (j.contains("acl") && !am.loadAclJson(j["acl"], error)) {
+    return false;
+  }
+  if (!aclFile.empty() && !am.loadAclFile(aclFile, error)) {
+    return false;
+  }
+  if (!pskFile.empty() && !am.loadPskFile(pskFile, error)) {
+    return false;
+  }
+  return true;
+}
+
+bool
+BrokerService::parseBridge(const json &jb, BridgeConfig &br, std::string &error)
+{
+  int version = br.protocolVersion;
+  std::string address, startType = "automatic";
+  uint16_t port = 1883;
+  if (!getStr(jb, "name", br.name, error) || !getStr(jb, "address", address, error) ||
+      !getNum(jb, "port", port, error) || !getNum(jb, "protocol-version", version, error) ||
+      !getStr(jb, "clientid", br.clientId, error) || !getStr(jb, "username", br.username, error) ||
+      !getStr(jb, "password", br.password, error) || !getNum(jb, "keepalive", br.keepalive, error) ||
+      !getBool(jb, "cleansession", br.cleanSession, error) ||
+      !getBool(jb, "outgoing-retain", br.outgoingRetain, error) ||
+      !getBool(jb, "notifications", br.notifications, error) ||
+      !getStr(jb, "notification-topic", br.notificationTopic, error) ||
+      !getNum(jb, "restart-timeout", br.restartTimeout, error) ||
+      !getNum(jb, "restart-timeout-max", br.restartTimeoutMax, error) ||
+      !getBool(jb, "round-robin", br.roundRobin, error) || !getStr(jb, "start-type", startType, error) ||
+      !getNum(jb, "threshold", br.threshold, error) || !getNum(jb, "idle-timeout", br.idleTimeout, error) ||
+      !getNum(jb, "queue-size", br.queueSize, error)) {
+    return false;
+  }
+  if (version != 31 && version != 311 && version != 5) {
+    error = "broker: bridge 'protocol-version' must be 31, 311 or 5";
+    return false;
+  }
+  br.protocolVersion = version;
+  if (startType == "automatic") {
+    br.startType = BridgeConfig::START_AUTOMATIC;
+  }
+  else if (startType == "lazy") {
+    br.startType = BridgeConfig::START_LAZY;
+  }
+  else if (startType == "once") {
+    br.startType = BridgeConfig::START_ONCE;
+  }
+  else {
+    error = "broker: bridge 'start-type' must be automatic, lazy or once";
+    return false;
+  }
+
+  // "address": "host" with "port", or "addresses": ["host:port", {"address", "port"}, ...]
+  if (!address.empty()) {
+    br.addresses.push_back(BridgeAddress{ address, port });
+  }
+  if (jb.contains("addresses")) {
+    if (!jb["addresses"].is_array()) {
+      error = "broker: bridge 'addresses' must be an array";
+      return false;
+    }
+    for (auto const &ja : jb["addresses"]) {
+      BridgeAddress a;
+      if (ja.is_string()) {
+        std::string hp = ja.get<std::string>();
+        size_t colon   = hp.rfind(':');
+        // "host:port" ("[v6]:port" for IPv6 with a port)
+        if (colon != std::string::npos && hp.find(':') == colon) {
+          a.host = hp.substr(0, colon);
+          a.port = (uint16_t) atoi(hp.c_str() + colon + 1);
+        }
+        else if (!hp.empty() && hp[0] == '[' && hp.find("]:") != std::string::npos) {
+          size_t end = hp.find("]:");
+          a.host     = hp.substr(1, end - 1);
+          a.port     = (uint16_t) atoi(hp.c_str() + end + 2);
+        }
+        else {
+          a.host = hp;
+          a.port = port;
+        }
+      }
+      else if (ja.is_object()) {
+        a.port = port;
+        if (!getStr(ja, "address", a.host, error) || !getNum(ja, "port", a.port, error)) {
+          return false;
+        }
+      }
+      if (a.host.empty() || !a.port) {
+        error = "broker: bad bridge address";
+        return false;
+      }
+      br.addresses.push_back(a);
+    }
+  }
+  if (br.addresses.empty()) {
+    error = "broker: a bridge needs 'address' or 'addresses'";
+    return false;
+  }
+  if (br.name.empty()) {
+    br.name = br.addresses[0].host;
+  }
+  if (br.clientId.empty()) {
+    br.clientId = hostName() + "." + br.name;
+  }
+  if (jb.contains("tls")) {
+    const json &t = jb["tls"];
+    br.tls        = true;
+    if (!getStr(t, "cafile", br.caFile, error) || !getStr(t, "capath", br.caPath, error) ||
+        !getStr(t, "certfile", br.certFile, error) || !getStr(t, "keyfile", br.keyFile, error) ||
+        !getStr(t, "tls-version", br.tlsVersion, error) || !getStr(t, "ciphers", br.ciphers, error) ||
+        !getBool(t, "insecure", br.insecure, error) || !getStr(t, "identity", br.pskIdentity, error) ||
+        !getStr(t, "psk", br.psk, error)) {
+      return false;
+    }
+    if (!br.psk.empty() && (br.pskIdentity.empty() || br.psk.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)) {
+      error = "broker: bridge TLS-PSK needs 'identity' and 'psk' in hex";
+      return false;
+    }
+  }
+  if (!jb.contains("topics") || !jb["topics"].is_array() || jb["topics"].empty()) {
+    error = "broker: bridge " + br.name + " needs 'topics'";
+    return false;
+  }
+  for (auto const &jt : jb["topics"]) {
+    BridgeTopic t;
+    std::string dir = jt.value("direction", "out");
+    if (dir == "out") {
+      t.direction = BridgeTopic::DIR_OUT;
+    }
+    else if (dir == "in") {
+      t.direction = BridgeTopic::DIR_IN;
+    }
+    else if (dir == "both") {
+      t.direction = BridgeTopic::DIR_BOTH;
+    }
+    else {
+      error = "broker: bridge topic 'direction' must be in, out or both";
+      return false;
+    }
+    int qos = 0;
+    if (!getStr(jt, "pattern", t.pattern, error) || !getNum(jt, "qos", qos, error) ||
+        !getStr(jt, "local-prefix", t.localPrefix, error) || !getStr(jt, "remote-prefix", t.remotePrefix, error)) {
+      return false;
+    }
+    if (t.pattern.empty()) {
+      t.pattern = "#";
+    }
+    if (qos < 0 || qos > 2 || !isValidTopicFilter(t.localPrefix + t.pattern) ||
+        !isValidTopicFilter(t.remotePrefix + t.pattern)) {
+      error = "broker: bad bridge topic '" + t.pattern + "'";
+      return false;
+    }
+    t.qos = (uint8_t) qos;
+    br.topics.push_back(t);
+  }
+  return true;
+}
+
+bool
+BrokerService::reload(const json &b, const json &remoteUsers, std::string &error, std::vector<std::string> *changes)
+{
+  BrokerService fresh;
+  fresh.m_internalSecret = m_internalSecret;
+  fresh.m_internalUser   = m_internalUser;
+  if (!fresh.configure(b, remoteUsers, error)) {
+    return false;
+  }
+  if (fresh.m_enabled != m_enabled) {
+    if (changes) {
+      changes->push_back("broker enable");
+    }
+    return true; // Starting or stopping the broker needs a restart
+  }
+  if (changes && fresh.m_restartOnly != m_restartOnly) {
+    changes->push_back("listeners, bridges, plugins, dynamic security or limits");
+  }
+  m_auth.replaceWith(fresh.m_auth);
+  if (fresh.m_listenerAuth.size() == m_listenerAuth.size()) {
+    for (size_t i = 0; i < m_listenerAuth.size(); i++) {
+      m_listenerAuth[i]->replaceWith(*fresh.m_listenerAuth[i]);
+    }
+  }
+  if (m_broker) {
+    Broker *broker = m_broker.get();
+    broker->post([broker]() { broker->refreshUsers(); });
+  }
+  spdlog::info("MQTT broker: users and ACLs reloaded ({} users)", m_auth.userCount() - 1);
   return true;
 }
 
@@ -482,7 +730,66 @@ BrokerService::start(std::string &error)
   if (m_server) {
     return true;
   }
+  // Extensions: dynamic security, then the plugins in their order
+  m_extensions.clear();
+  m_dynsec.reset();
+  if (m_dynsecEnabled) {
+    m_dynsec = std::make_shared<DynamicSecurity>();
+    if (!m_dynsec->load(m_dynsecFile, m_dynsecAdminUser, m_dynsecAdminPassword, error)) {
+      m_dynsec.reset();
+      return false;
+    }
+    m_extensions.push_back(m_dynsec);
+  }
+  for (auto const &pc : m_pluginConfigs) {
+    auto plugin = std::make_shared<Plugin>();
+    if (!plugin->load(pc.path, pc.options, pc.rights, error)) {
+      m_extensions.clear();
+      m_dynsec.reset();
+      return false;
+    }
+    spdlog::info("MQTT broker: plugin {} loaded", pc.path);
+    m_extensions.push_back(plugin);
+  }
+  m_auth.setExtensions(m_extensions);
+  for (auto &am : m_listenerAuth) {
+    am->setExtensions(m_extensions);
+  }
+
   m_broker.reset(new Broker(m_settings, m_auth));
+  m_broker->setAuthResolver([this](const std::string &name) -> AuthManager * {
+    for (auto const &l : m_listenerConfigs) {
+      if (l.settings.name == name && !name.empty()) {
+        return l.settings.auth;
+      }
+    }
+    return nullptr;
+  });
+  if (m_dynsec) {
+    Broker *broker = m_broker.get();
+    m_dynsec->setKickHandler(
+      [broker](const std::string &username) { broker->post([broker, username]() { broker->disconnectUser(username); }); });
+    DynamicSecurity *ds = m_dynsec.get();
+    m_broker->setControlHandler([broker, ds](const BrokerUserPtr &user,
+                                             const std::string &username,
+                                             const std::string &clientId,
+                                             const std::string &topic,
+                                             const std::string &payload) {
+      if (topic != DYNSEC_TOPIC) {
+        return false;
+      }
+      if (!ds->mayControl(user.get(), username, clientId)) {
+        spdlog::info("MQTT broker: {} ({}) may not use dynamic security", clientId, username);
+        return true;
+      }
+      Message reply;
+      reply.topic   = DYNSEC_RESPONSE_TOPIC;
+      reply.payload = ds->handleCommands(payload);
+      reply.qos     = 1;
+      broker->publish(reply);
+      return true;
+    });
+  }
   if (m_persistence) {
     std::string perr;
     if (!m_broker->loadState(m_persistenceFile, perr)) {
@@ -520,7 +827,10 @@ BrokerService::start(std::string &error)
   }
   m_lastSave = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
                  .count();
-  spdlog::info("MQTT broker: started ({} users, {} bridges)", m_auth.userCount() - 1, m_bridges.size());
+  spdlog::info("MQTT broker: started ({} users, {} bridges, {} extensions)",
+               m_auth.userCount() - 1,
+               m_bridges.size(),
+               m_extensions.size());
   return true;
 }
 
@@ -543,6 +853,13 @@ BrokerService::stop(void)
   m_bridges.clear();
   m_server.reset();
   m_broker.reset();
+  // After the broker: nothing calls the extensions any more
+  m_auth.setExtensions({});
+  for (auto &am : m_listenerAuth) {
+    am->setExtensions({});
+  }
+  m_extensions.clear();
+  m_dynsec.reset();
 }
 
 void

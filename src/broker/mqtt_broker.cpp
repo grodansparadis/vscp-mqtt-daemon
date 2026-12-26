@@ -326,6 +326,14 @@ void
 Broker::handlePacket(Connection *c, const RawPacket &raw)
 {
   if (!c->connected) {
+    if (raw.type == AUTH && c->pendingConnect) {
+      handleAuth(c, raw);
+      return;
+    }
+    if (c->pendingConnect) {
+      protocolClose(c, RC_PROTOCOL_ERROR, "Only AUTH is allowed during authentication");
+      return;
+    }
     if (raw.type != CONNECT) {
       protocolClose(c, RC_PROTOCOL_ERROR, "First packet is not CONNECT");
       return;
@@ -367,8 +375,7 @@ Broker::handlePacket(Connection *c, const RawPacket &raw)
         protocolClose(c, RC_PROTOCOL_ERROR, "AUTH in MQTT 3");
       }
       else {
-        // Enhanced authentication is not offered, so AUTH is never expected
-        protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+        handleAuth(c, raw);
       }
       break;
     default:
@@ -406,14 +413,49 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
   c->version = pkt.version;
   uint8_t v  = pkt.version;
 
-  if (pkt.props.authMethod) {
-    sendConnackError(c, v, RC_BAD_AUTHENTICATION_METHOD, "Enhanced authentication is not supported");
-    return;
-  }
-
   // Connection limit
   if (m_settings.maxConnections >= 0 && (int) m_stats.clientsConnected >= m_settings.maxConnections) {
     sendConnackError(c, v, v == MQTT_V5 ? RC_SERVER_BUSY : RC_SERVER_UNAVAILABLE, "Too many connections");
+    return;
+  }
+
+  // MQTT 5 enhanced authentication: SCRAM-SHA-512
+  if (pkt.props.authMethod) {
+    if (*pkt.props.authMethod != SCRAM_SHA_512 || (c->listener && c->listener->useIdentityAsUsername)) {
+      sendConnackError(c,
+                       v,
+                       RC_BAD_AUTHENTICATION_METHOD,
+                       "Authentication method " + *pkt.props.authMethod + " is not supported");
+      return;
+    }
+    if (pkt.password) {
+      sendConnackError(c, v, RC_BAD_AUTHENTICATION_METHOD, "A password together with SCRAM");
+      return;
+    }
+    AuthManager &am = authOf(c);
+    auto scram      = std::make_shared<ScramServer>();
+    BrokerUserPtr scramUser;
+    std::string serverFirst, error;
+    bool ok = scram->start(
+      pkt.props.authData.value_or(""),
+      [&](const std::string &user, std::string &salt, int &iter, std::string &salted) {
+        return am.scramCredentials(user, salt, iter, salted, scramUser);
+      },
+      serverFirst,
+      error);
+    if (!ok || (pkt.username && *pkt.username != scram->username())) {
+      m_stats.authFailures++;
+      sendConnackError(c, v, RC_NOT_AUTHORIZED, ok ? "SCRAM user is not the CONNECT user name" : error);
+      return;
+    }
+    c->authMethod     = SCRAM_SHA_512;
+    c->scram          = scram;
+    c->scramUser      = scramUser;
+    c->pendingConnect = pkt;
+    Properties props;
+    props.authMethod = SCRAM_SHA_512;
+    props.authData   = serverFirst;
+    write(c, encodeAuth(RC_CONTINUE_AUTHENTICATION, props));
     return;
   }
 
@@ -426,14 +468,27 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
       return;
     }
   }
-  AuthResult auth = m_auth.authenticate(pkt.username, pkt.password, c->link->remoteAddress(), certUser);
+  AuthResult auth =
+    authOf(c).authenticate(pkt.username, pkt.password, c->link->remoteAddress(), certUser, pkt.clientId);
   if (!auth.ok) {
     m_stats.authFailures++;
     sendConnackError(c, v, auth.reason, auth.text);
     return;
   }
+  continueConnect(c, pkt, auth, certUser.empty() ? pkt.username.value_or("") : certUser, Properties());
+}
+
+void
+Broker::continueConnect(Connection *c,
+                        ConnectPacket &pkt,
+                        const AuthResult &auth,
+                        const std::string &username,
+                        const Properties &authProps)
+{
+  uint8_t v   = pkt.version;
   c->user     = auth.user;
-  c->username = certUser.empty() ? pkt.username.value_or("") : certUser;
+  c->username = username;
+  c->isBridge = pkt.bridge;
 
   // Client identifier
   bool assigned = false;
@@ -534,6 +589,9 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
   s->username       = c->username;
   s->user           = c->user;
   s->mountPoint     = c->listener ? c->listener->mountPoint : "";
+  s->auth           = c->listener ? c->listener->auth : nullptr;
+  s->listenerName   = c->listener ? c->listener->name : "";
+  s->isBridge       = c->isBridge;
   s->expiryInterval = expiry;
   s->conn           = c;
 
@@ -552,7 +610,7 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
   m_stats.clientsMaximum = std::max(m_stats.clientsMaximum, m_stats.clientsConnected);
 
   // CONNACK
-  Properties props;
+  Properties props = authProps;
   if (v == MQTT_V5) {
     if (assigned) {
       props.assignedClientId = pkt.clientId;
@@ -593,6 +651,7 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
                 c->link->remoteAddress(),
                 v == MQTT_V5 ? "5" : (v == MQTT_V311 ? "3.1.1" : "3.1"),
                 c->username);
+  authOf(c).clientEvent(EXT_EVENT_CONNECTED, pkt.clientId, c->username);
 
   // A resumed session: resend what was not acknowledged, then the queue
   if (sessionPresent) {
@@ -692,9 +751,20 @@ Broker::handlePublish(Connection *c, const RawPacket &raw)
   }
 
   std::string topic = c->session->mountPoint + pkt.topic;
-  if (!m_auth.aclCheck(c->user, c->username, c->clientId, topic, ACL_WRITE) ||
+  // $CONTROL: requests to the broker (dynamic security), not routed
+  if (m_controlHandler && topic.compare(0, 9, "$CONTROL/") == 0 &&
+      m_controlHandler(c->user, c->username, c->clientId, topic, pkt.payload)) {
+    if (pkt.qos == 2) {
+      c->session->awaitingRel.insert(pkt.packetId);
+    }
+    ack(RC_SUCCESS);
+    return;
+  }
+
+  if (!authOf(c).aclCheck(c->user, c->username, c->clientId, topic, ACL_WRITE) ||
       (m_settings.checkVscpRights &&
-       !AuthManager::vscpPublishAllowed(c->user.get(), m_auth.anonymousRights(), pkt.payload))) {
+       !AuthManager::vscpPublishAllowed(c->user.get(), authOf(c).anonymousRights(), pkt.payload)) ||
+      !authOf(c).messageAllowed(c->clientId, c->username, topic, pkt.payload, pkt.qos, pkt.retain)) {
     spdlog::debug("MQTT broker: {} may not publish to {}", c->clientId, topic);
     m_stats.publishDropped++;
     ack(RC_NOT_AUTHORIZED);
@@ -804,7 +874,7 @@ Broker::route(const MessagePtr &msg)
 
   for (auto const &a : aggs) {
     uint8_t qos = m_settings.upgradeOutgoingQos ? a.second.qos : std::min(msg->qos, a.second.qos);
-    bool retain = msg->retain && a.first->version == MQTT_V5 && a.second.rap;
+    bool retain = msg->retain && (a.first->version == MQTT_V5 || a.first->isBridge) && a.second.rap;
     deliverTo(a.first, msg, qos, retain, a.second.ids);
   }
 
@@ -841,11 +911,11 @@ Broker::route(const MessagePtr &msg)
 bool
 Broker::readAllowed(Session *s, const std::string &topic, const std::string &payload)
 {
-  if (!m_auth.aclCheck(s->user, s->username, s->clientId, topic, ACL_READ)) {
+  if (!authOf(s).aclCheck(s->user, s->username, s->clientId, topic, ACL_READ)) {
     return false;
   }
   if (m_settings.checkVscpRights &&
-      !AuthManager::vscpDeliveryAllowed(s->user.get(), m_auth.anonymousRights(), payload)) {
+      !AuthManager::vscpDeliveryAllowed(s->user.get(), authOf(s).anonymousRights(), payload)) {
     return false;
   }
   return true;
@@ -1142,7 +1212,7 @@ Broker::handleSubscribe(Connection *c, const RawPacket &raw)
       continue;
     }
     filter = s->mountPoint + filter;
-    if (!m_auth.aclCheck(c->user, c->username, c->clientId, filter, ACL_SUBSCRIBE)) {
+    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, filter, ACL_SUBSCRIBE)) {
       codes.push_back(v == MQTT_V5 ? RC_NOT_AUTHORIZED : 0x80);
       continue;
     }
@@ -1151,8 +1221,9 @@ Broker::handleSubscribe(Connection *c, const RawPacket &raw)
     sub.shareGroup        = isShared ? group : "";
     sub.fullFilter        = isShared ? ("$share/" + group + "/" + filter) : filter;
     sub.qos               = std::min(req.qos, m_settings.maxQos);
-    sub.noLocal           = req.noLocal;
-    sub.retainAsPublished = req.retainAsPublished;
+    // A Mosquitto bridge (try_private) gets no loops and the retain flags as published
+    sub.noLocal           = req.noLocal || (c->isBridge && !isShared);
+    sub.retainAsPublished = req.retainAsPublished || c->isBridge;
     sub.retainHandling    = req.retainHandling;
     sub.subscriptionId    = subId;
     bool isNew            = !s->subs.count(sub.fullFilter);
@@ -1216,6 +1287,10 @@ Broker::handleUnsubscribe(Connection *c, const RawPacket &raw)
     bool isShared = parseSharedSubscription(f, group, filter, valid);
     std::string full =
       isShared ? ("$share/" + group + "/" + s->mountPoint + filter) : (s->mountPoint + f);
+    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, isShared ? full : (s->mountPoint + f), ACL_UNSUBSCRIBE)) {
+      codes.push_back(c->version == MQTT_V5 ? RC_NOT_AUTHORIZED : RC_SUCCESS);
+      continue;
+    }
     auto it = s->subs.find(full);
     if (it == s->subs.end()) {
       codes.push_back(RC_NO_SUBSCRIPTION_EXISTED);
@@ -1277,6 +1352,7 @@ Broker::endConnection(Connection *c, bool publishWillNow)
     }
   }
   c->session = nullptr;
+  authOf(s).clientEvent(EXT_EVENT_DISCONNECTED, s->clientId, s->username);
   if (publishWillNow && c->will) {
     Message w;
     uint32_t delay = 0;
@@ -1317,9 +1393,9 @@ Broker::buildWill(Session *s, Connection *c, Message &w, uint32_t &delay)
   delay            = c->will->props.willDelay.value_or(0);
   c->will.reset();
   // The ACL and VSCP rights are checked when the will is published
-  return m_auth.aclCheck(s->user, s->username, s->clientId, w.topic, ACL_WRITE) &&
+  return authOf(s).aclCheck(s->user, s->username, s->clientId, w.topic, ACL_WRITE) &&
          (!m_settings.checkVscpRights ||
-          AuthManager::vscpPublishAllowed(s->user.get(), m_auth.anonymousRights(), w.payload));
+          AuthManager::vscpPublishAllowed(s->user.get(), authOf(s).anonymousRights(), w.payload));
 }
 
 void
@@ -1375,6 +1451,190 @@ Broker::shutdown(void)
     c->closing = true;
     c->link->close();
   }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// AUTH: SCRAM-SHA-512 at connect and re-authentication
+//
+
+void
+Broker::handleAuth(Connection *c, const RawPacket &raw)
+{
+  AuthPacket pkt;
+  DecodeError err;
+  if (!decodeAuth(raw, pkt, err)) {
+    if (c->pendingConnect) {
+      sendConnackError(c, MQTT_V5, err.reason ? err.reason : (uint8_t) RC_MALFORMED_PACKET, err.text);
+    }
+    else {
+      protocolClose(c, err.reason ? err.reason : (uint8_t) RC_MALFORMED_PACKET, err.text);
+    }
+    return;
+  }
+  std::string method = pkt.props.authMethod.value_or("");
+
+  // The client's second message during CONNECT
+  if (c->pendingConnect) {
+    ConnectPacket connect = *c->pendingConnect;
+    c->pendingConnect.reset();
+    if (pkt.reason != RC_CONTINUE_AUTHENTICATION || method != c->authMethod || !c->scram) {
+      m_stats.authFailures++;
+      sendConnackError(c, MQTT_V5, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+      return;
+    }
+    std::string serverFinal, error;
+    if (!c->scram->finish(pkt.props.authData.value_or(""), serverFinal, error)) {
+      m_stats.authFailures++;
+      sendConnackError(c, MQTT_V5, RC_NOT_AUTHORIZED, error);
+      return;
+    }
+    std::string username = c->scram->username();
+    c->scram.reset();
+    AuthResult auth = authOf(c).authorizeUser(c->scramUser, c->link->remoteAddress());
+    c->scramUser.reset();
+    if (!auth.ok) {
+      m_stats.authFailures++;
+      sendConnackError(c, MQTT_V5, auth.reason, auth.text);
+      return;
+    }
+    Properties props;
+    props.authMethod = SCRAM_SHA_512;
+    props.authData   = serverFinal;
+    continueConnect(c, connect, auth, username, props);
+    return;
+  }
+
+  // Re-authentication of a connected client
+  if (c->authMethod.empty() || method != c->authMethod) {
+    protocolClose(c, RC_PROTOCOL_ERROR, "AUTH with another method than CONNECT");
+    return;
+  }
+  if (pkt.reason == RC_REAUTHENTICATE && !c->reauthenticating) {
+    AuthManager &am = authOf(c);
+    auto scram      = std::make_shared<ScramServer>();
+    BrokerUserPtr scramUser;
+    std::string serverFirst, error;
+    bool ok = scram->start(
+      pkt.props.authData.value_or(""),
+      [&](const std::string &user, std::string &salt, int &iter, std::string &salted) {
+        return am.scramCredentials(user, salt, iter, salted, scramUser);
+      },
+      serverFirst,
+      error);
+    if (!ok || scram->username() != c->username) {
+      m_stats.authFailures++;
+      protocolClose(c, RC_NOT_AUTHORIZED, ok ? "Re-authentication as another user" : error);
+      return;
+    }
+    c->scram            = scram;
+    c->scramUser        = scramUser;
+    c->reauthenticating = true;
+    Properties props;
+    props.authMethod = SCRAM_SHA_512;
+    props.authData   = serverFirst;
+    write(c, encodeAuth(RC_CONTINUE_AUTHENTICATION, props));
+    return;
+  }
+  if (pkt.reason == RC_CONTINUE_AUTHENTICATION && c->reauthenticating && c->scram) {
+    c->reauthenticating = false;
+    std::string serverFinal, error;
+    bool ok = c->scram->finish(pkt.props.authData.value_or(""), serverFinal, error);
+    c->scram.reset();
+    AuthResult auth;
+    if (ok) {
+      auth = authOf(c).authorizeUser(c->scramUser, c->link->remoteAddress());
+    }
+    c->scramUser.reset();
+    if (!ok || !auth.ok) {
+      m_stats.authFailures++;
+      protocolClose(c, RC_NOT_AUTHORIZED, ok ? auth.text : error);
+      return;
+    }
+    // The user's rights as they are now
+    c->user = auth.user;
+    if (c->session) {
+      c->session->user = auth.user;
+    }
+    Properties props;
+    props.authMethod = SCRAM_SHA_512;
+    props.authData   = serverFinal;
+    write(c, encodeAuth(RC_SUCCESS, props));
+    spdlog::debug("MQTT broker: client {} re-authenticated", c->clientId);
+    return;
+  }
+  protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// User changes
+//
+
+void
+Broker::refreshUsers(void)
+{
+  size_t dropped = 0;
+  for (auto c : m_connections) {
+    if (!c->connected || c->closing) {
+      continue;
+    }
+    AuthManager &am = authOf(c);
+    std::string why;
+    BrokerUserPtr user;
+    if (c->username.empty()) {
+      if (!c->user && !am.allowAnonymous() && am.extensions().empty()) {
+        why = "Anonymous clients are no longer allowed";
+      }
+    }
+    else if (c->user && (c->user->source == "plugin" || c->user->source == "dynamic-security")) {
+      continue; // The extension keeps its own users
+    }
+    else if (!(user = am.findUser(c->username))) {
+      why = "User " + c->username + " was removed";
+    }
+    else {
+      AuthResult where = am.authorizeUser(user, c->link->remoteAddress());
+      if (!where.ok) {
+        why = where.text;
+      }
+    }
+    if (!why.empty()) {
+      protocolClose(c, RC_ADMINISTRATIVE_ACTION, why);
+      dropped++;
+      continue;
+    }
+    if (user) {
+      c->user = user;
+      if (c->session) {
+        c->session->user = user;
+      }
+    }
+  }
+  // Offline sessions get their user as it is now too
+  for (auto &it : m_sessions) {
+    Session *s = it.second.get();
+    if (!s->conn && !s->username.empty()) {
+      BrokerUserPtr user = authOf(s).findUser(s->username);
+      if (user) {
+        s->user = user;
+      }
+    }
+  }
+  if (dropped) {
+    spdlog::info("MQTT broker: {} client(s) disconnected after the users changed", dropped);
+  }
+}
+
+size_t
+Broker::disconnectUser(const std::string &username, uint8_t reason)
+{
+  size_t n = 0;
+  for (auto c : m_connections) {
+    if (c->connected && !c->closing && c->username == username) {
+      protocolClose(c, reason, "Disconnected by the administrator");
+      n++;
+    }
+  }
+  return n;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1609,6 +1869,8 @@ Broker::saveState(const std::string &path, std::string &error)
     nlohmann::json js;
     js["client-id"]      = s->clientId;
     js["username"]       = s->username;
+    js["listener"]       = s->listenerName;
+    js["bridge"]         = s->isBridge;
     js["mount-point"]    = s->mountPoint;
     js["protocol"]       = s->version;
     js["expiry"]         = s->expiryInterval;
@@ -1716,7 +1978,10 @@ Broker::loadState(const std::string &path, std::string &error)
         continue;
       }
       // The user as configured now (the rights may have changed)
-      s->user = m_auth.findUser(s->username);
+      s->listenerName = js.value("listener", "");
+      s->auth         = m_authResolver ? m_authResolver(s->listenerName) : nullptr;
+      s->isBridge     = js.value("bridge", false);
+      s->user         = authOf(s.get()).findUser(s->username);
       for (auto const &jsub : js.value("subscriptions", nlohmann::json::array())) {
         Subscription sub;
         sub.fullFilter        = jsub.value("full-filter", "");

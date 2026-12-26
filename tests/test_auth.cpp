@@ -224,6 +224,22 @@ TEST(Auth, VscpRights)
   u.filter.mask_class   = 0xFFFF;
   EXPECT_FALSE(AuthManager::vscpDeliveryAllowed(&u, 0, ev));
 
+  // CLASS2.PROTOCOL needs l2ctrl, CLASS2.HLO needs hlo: separate bits
+  std::string l2  = R"({"vscpHead":0,"vscpClass":1024,"vscpType":1,"vscpGuid":"00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01","vscpData":[]})";
+  std::string hlo = R"({"vscpHead":0,"vscpClass":1028,"vscpType":1,"vscpGuid":"00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01","vscpData":[]})";
+  EXPECT_NE(RIGHT_SEND_L2CTRL, RIGHT_SEND_HLO);
+  u.hasFilter = false;
+  u.rights    = RIGHT_SEND_EVENT | RIGHT_SEND_L2CTRL;
+  EXPECT_TRUE(AuthManager::vscpPublishAllowed(&u, 0, l2));
+  EXPECT_FALSE(AuthManager::vscpPublishAllowed(&u, 0, hlo));
+  u.rights = RIGHT_SEND_EVENT | RIGHT_SEND_HLO;
+  EXPECT_FALSE(AuthManager::vscpPublishAllowed(&u, 0, l2));
+  EXPECT_TRUE(AuthManager::vscpPublishAllowed(&u, 0, hlo));
+  EXPECT_EQ(parseRights("hlo-events"), RIGHT_SEND_HLO);
+  EXPECT_EQ(parseRights("l2ctrl-events"), RIGHT_SEND_L2CTRL);
+  EXPECT_EQ(RIGHTS_DRIVER & RIGHT_SEND_HLO, RIGHT_SEND_HLO);
+  EXPECT_EQ(RIGHTS_USER & RIGHT_SEND_HLO, 0u);
+
   // Anonymous rights
   EXPECT_TRUE(AuthManager::vscpPublishAllowed(nullptr, RIGHTS_USER, ev));
   EXPECT_FALSE(AuthManager::vscpPublishAllowed(nullptr, 0, ev));

@@ -36,10 +36,13 @@
 #include "mqtt_auth.h"
 #include "mqtt_bridge.h"
 #include "mqtt_broker.h"
+#include "mqtt_dynsec.h"
+#include "mqtt_ext.h"
 #include "mqtt_server.h"
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,6 +71,19 @@ public:
   void setVersionString(const std::string &version);
 
   bool start(std::string &error);
+
+  /*!
+    Reload while running (SIGHUP): users, password and PSK files, ACLs and
+    anonymous access, for the broker and each listener. Connected clients
+    get their new rights; those whose user is gone are disconnected. Other
+    changes (listeners, bridges, limits) need a restart and are reported in
+    changes. Returns false with error set on a bad configuration; the old
+    one is kept then.
+  */
+  bool reload(const nlohmann::json &broker,
+              const nlohmann::json &remoteUsers,
+              std::string &error,
+              std::vector<std::string> *changes = nullptr);
   void stop(void);
   bool isRunning(void) const { return m_server && m_server->isRunning(); }
 
@@ -88,10 +104,19 @@ public:
 
   Broker *broker(void) { return m_broker.get(); }
   AuthManager &auth(void) { return m_auth; }
+  DynamicSecurity *dynamicSecurity(void) { return m_dynsec.get(); }
+  const std::vector<std::unique_ptr<Bridge>> &bridges(void) const { return m_bridges; }
   const BrokerSettings &settings(void) const { return m_settings; }
 
 private:
   void tickHook(void);
+  bool loadAuth(const nlohmann::json &primary,
+                const nlohmann::json &fallback,
+                const nlohmann::json &remoteUsers,
+                AuthManager &am,
+                std::string &error);
+  bool parseBridge(const nlohmann::json &jb, BridgeConfig &br, std::string &error);
+  static nlohmann::json restartOnlyPart(const nlohmann::json &broker);
 
   bool m_enabled = false;
   BrokerSettings m_settings;
@@ -101,6 +126,23 @@ private:
   std::unique_ptr<Broker> m_broker;
   std::unique_ptr<MqttServer> m_server;
   std::vector<std::unique_ptr<Bridge>> m_bridges;
+  nlohmann::json m_restartOnly;   // The settings a reload can not change
+
+  // Per-listener users and ACLs (per-listener-settings), by listener index
+  bool m_perListener = false;
+  std::vector<std::unique_ptr<AuthManager>> m_listenerAuth;
+
+  // Extensions
+  bool m_dynsecEnabled = false;
+  std::string m_dynsecFile, m_dynsecAdminUser, m_dynsecAdminPassword;
+  std::shared_ptr<DynamicSecurity> m_dynsec;
+  struct PluginConfig {
+    std::string path;
+    std::map<std::string, std::string> options;
+    uint32_t rights = RIGHTS_USER;
+  };
+  std::vector<PluginConfig> m_pluginConfigs;
+  std::vector<AuthExtensionPtr> m_extensions;
 
   bool m_persistence = false;
   std::string m_persistenceFile;

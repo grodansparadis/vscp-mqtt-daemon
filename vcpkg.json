@@ -18,5 +18,13 @@
     "libsodium",
     "mosquitto",
     "sqlite3"
-  ]
+  ],
+  "features": {
+    "tests": {
+      "description": "The tests of the internal MQTT broker",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  }
 }

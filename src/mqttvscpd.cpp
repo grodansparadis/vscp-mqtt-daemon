@@ -137,7 +137,7 @@ createDirectoryRecursive(const std::string &path)
 }
 
 void
-_sighandlerStop(int sig)
+_sighandlerStop(int /*sig*/)
 {
   fprintf(stderr, "mqttvscpd: signal received, forced to stop.\n");
   gpobj->m_bQuit = true;
@@ -145,7 +145,16 @@ _sighandlerStop(int sig)
 }
 
 void
-_sighandlerRestart(int sig)
+_sighandlerReload(int /*sig*/)
+{
+  // Only an atomic flag here: the main loop does the reload
+  if (gpobj) {
+    gpobj->m_bReload = true;
+  }
+}
+
+void
+_sighandlerRestart(int /*sig*/)
 {
   fprintf(stderr, "mqttvscpd: signal received, restart. %s\n", strerror(errno));
   gpobj->m_bQuit = true;
@@ -215,6 +224,8 @@ static void
 setupSignalHandlers()
 {
   struct sigaction my_action;
+  memset(&my_action, 0, sizeof(my_action));
+  sigemptyset(&my_action.sa_mask);
 
   // Ignore SIGPIPE
   my_action.sa_handler = SIG_IGN;
@@ -241,8 +252,8 @@ setupSignalHandlers()
   my_action.sa_flags   = SA_RESTART;
   sigaction(SIGTERM, &my_action, NULL);
 
-  // Redirect SIGHUP
-  my_action.sa_handler = _sighandlerStop;
+  // SIGHUP: reload the users and access rules (systemctl reload mqttvscpd)
+  my_action.sa_handler = _sighandlerReload;
   my_action.sa_flags   = SA_RESTART;
   sigaction(SIGHUP, &my_action, NULL);
 }

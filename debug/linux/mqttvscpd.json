@@ -25,6 +25,44 @@
         "udp-port" : 9999
     },
 
+    "remoteuser" : [
+        {
+            "username" : "admin",
+            "password" : "$argon2id$v=19$m=8192,t=2,p=1$Z2hwoEuQX4aROdiGtQFRdw$bSDjuvFkja4Gm4S8GAb3GD0x9bj66R5vEg6sgOiCt0g",
+            "fullname" : "Developer admin (password: secret)",
+            "privilege" : "admin",
+            "allowed_remotes" : "-0.0.0.0/0,+127.0.0.1,+::1"
+        }
+    ],
+
+    "broker" : {
+        "enable" : false,
+        "allow-anonymous" : false,
+        "anonymous-rights" : "receive-events",
+        "check-vscp-rights" : true,
+        "persistence" : true,
+        "persistence-file" : "/tmp/mqttvscpd-broker.json",
+        "autosave-interval" : 60,
+        "sys-interval" : 10,
+        "per-listener-settings" : false,
+        "listeners" : [
+            { "type" : "mqtt", "address" : "127.0.0.1", "port" : 1884 },
+            { "type" : "ws", "address" : "127.0.0.1", "port" : 8084, "path" : "/mqtt" }
+        ],
+        "acl" : [
+            { "user" : "admin", "topic" : "#", "access" : "readwrite" },
+            { "user" : "admin", "topic" : "$SYS/#", "access" : "read" }
+        ],
+        "dynamic-security" : {
+            "enable" : false,
+            "file" : "/tmp/mqttvscpd-dynamic-security.json",
+            "admin-username" : "dsadmin",
+            "admin-password" : "dspw"
+        },
+        "plugins" : [],
+        "bridges" : []
+    },
+
     "mqtt" : {
         "bind" : "",   
         "host" : "192.168.1.7",

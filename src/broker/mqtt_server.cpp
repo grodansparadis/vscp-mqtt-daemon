@@ -237,6 +237,21 @@ passwordCallback(char *buf, int size, int /*rwflag*/, void *userdata)
   return (int) pw->size();
 }
 
+// TLS-PSK: the key of an identity from the listener's (or the broker's) PSK file
+unsigned int
+pskServerCallback(SSL *ssl, const char *identity, unsigned char *psk, unsigned int maxLen)
+{
+  SSL_CTX *ctx  = SSL_get_SSL_CTX(ssl);
+  auto *auth    = ctx ? static_cast<AuthManager *>(SSL_CTX_get_app_data(ctx)) : nullptr;
+  std::string key;
+  if (!auth || !identity || !auth->pskKey(identity, key) || key.size() > maxLen) {
+    spdlog::info("MQTT broker: unknown TLS-PSK identity {}", identity ? identity : "");
+    return 0;
+  }
+  memcpy(psk, key.data(), key.size());
+  return (unsigned int) key.size();
+}
+
 bool
 makeWakePair(intptr_t &rd, intptr_t &wr)
 {
@@ -437,18 +452,32 @@ MqttServer::openListener(Listener &l, std::string &error)
       SSL_CTX_set_default_passwd_cb(l.ctx, passwordCallback);
       SSL_CTX_set_default_passwd_cb_userdata(l.ctx, (void *) &l.cfg.tls.keyPassword);
     }
-    if (cfg.tls.certFile.empty() || cfg.tls.keyFile.empty()) {
+    bool psk = !cfg.tls.pskHint.empty();
+    if (!psk && (cfg.tls.certFile.empty() || cfg.tls.keyFile.empty())) {
       error = "TLS listener " + l.cfg.settings.name + " needs certfile and keyfile";
       return false;
     }
-    if (SSL_CTX_use_certificate_chain_file(l.ctx, cfg.tls.certFile.c_str()) != 1) {
+    if (!cfg.tls.certFile.empty() &&
+        SSL_CTX_use_certificate_chain_file(l.ctx, cfg.tls.certFile.c_str()) != 1) {
       error = "Can not load certificate " + cfg.tls.certFile + ": " + sslErrors();
       return false;
     }
-    if (SSL_CTX_use_PrivateKey_file(l.ctx, cfg.tls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
-        SSL_CTX_check_private_key(l.ctx) != 1) {
+    if (!cfg.tls.keyFile.empty() && (SSL_CTX_use_PrivateKey_file(l.ctx, cfg.tls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
+                                     SSL_CTX_check_private_key(l.ctx) != 1)) {
       error = "Can not load private key " + cfg.tls.keyFile + ": " + sslErrors();
       return false;
+    }
+    if (psk) {
+      SSL_CTX_set_app_data(l.ctx, l.cfg.settings.auth ? l.cfg.settings.auth : &m_broker.auth());
+      SSL_CTX_set_psk_server_callback(l.ctx, pskServerCallback);
+      if (SSL_CTX_use_psk_identity_hint(l.ctx, cfg.tls.pskHint.c_str()) != 1) {
+        error = "Bad psk-hint: " + sslErrors();
+        return false;
+      }
+      if (cfg.tls.ciphers.empty()) {
+        // PSK cipher suites for TLS 1.2 (TLS 1.3 uses PSK with its own suites)
+        SSL_CTX_set_cipher_list(l.ctx, cfg.tls.certFile.empty() ? "PSK" : "PSK:DEFAULT");
+      }
     }
     if (!cfg.tls.ciphers.empty() && SSL_CTX_set_cipher_list(l.ctx, cfg.tls.ciphers.c_str()) != 1) {
       error = "Bad cipher list: " + sslErrors();
@@ -475,7 +504,7 @@ MqttServer::openListener(Listener &l, std::string &error)
       }
       X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
     }
-    if (cfg.tls.requireCertificate || cfg.settings.useIdentityAsUsername) {
+    if (cfg.tls.requireCertificate || (cfg.settings.useIdentityAsUsername && cfg.tls.pskHint.empty())) {
       SSL_CTX_set_verify(l.ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
     }
     else if (!cfg.tls.caFile.empty() || !cfg.tls.caPath.empty()) {
@@ -808,12 +837,17 @@ MqttServer::handleRead(Conn *c)
     }
     c->handshakeDone = true;
     c->sslWantsWrite = false;
+    // TLS-PSK: the identity is the user name (use-identity-as-username)
+    const char *pskIdentity = SSL_get_psk_identity(c->ssl);
+    if (pskIdentity && *pskIdentity) {
+      c->identity = pskIdentity;
+    }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
     X509 *cert = SSL_get1_peer_certificate(c->ssl);
 #else
     X509 *cert = SSL_get_peer_certificate(c->ssl);
 #endif
-    if (cert) {
+    if (cert && c->identity.empty()) {
       const X509_NAME *subject = X509_get_subject_name(cert);
       if (c->listener->cfg.tls.identityField == "subject") {
         BIO *bio = BIO_new(BIO_s_mem());
@@ -829,6 +863,8 @@ MqttServer::handleRead(Conn *c)
           c->identity = cn;
         }
       }
+    }
+    if (cert) {
       X509_free(cert);
     }
   }

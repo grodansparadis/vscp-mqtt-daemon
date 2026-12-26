@@ -62,11 +62,17 @@ jobs:
           -A x64
           -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
           -DVCPKG_TARGET_TRIPLET=x64-windows
+          -DVCPKG_MANIFEST_FEATURES=tests
+          -DMQTTVSCPD_BUILD_TESTS=ON
           -DVSCPD_BUILD_MANPAGES=OFF
           -DVSCPD_PACKAGE_GENERATORS=ZIP\;NSIS
 
       - name: Build
         run: cmake --build build --config Release --parallel
+
+      - name: Test (internal MQTT broker)
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 600
 
       - name: Package
         run: cpack --config build/CPackConfig.cmake -C Release

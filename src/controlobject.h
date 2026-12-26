@@ -212,6 +212,12 @@ public:
   // Atomic: set from signal handler / other threads, read in main loop
   std::atomic<bool> m_bQuit;
 
+  // Set by SIGHUP: reload the users and access rules
+  std::atomic<bool> m_bReload{ false };
+
+  // The configuration file (for reloads)
+  std::string m_configFile;
+
   // User configurable server name
   std::string m_strServerName;
 
@@ -325,6 +331,13 @@ public:
     that ask for it at it.
   */
   bool startBroker(void);
+
+  /*!
+    Reload (SIGHUP): read the configuration file again and give the
+    internal broker its new users, password, ACL and PSK files. Other
+    settings need a restart.
+  */
+  void reloadConfiguration(void);
 
   /*!
    Base topic for VSCP MQTT daemon info. Should end with slash

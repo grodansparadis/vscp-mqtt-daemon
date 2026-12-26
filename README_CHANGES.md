@@ -9,7 +9,20 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 - New: an optional internal MQTT broker, so no separate broker (such as Mosquitto) is needed. Turn it on with `"broker": { "enable": true }`; the daemon and each driver use it when their `mqtt` `host` is `"internal"`, empty or not given, and other brokers as before. MQTT 3.1, 3.1.1 and 5.0 with QoS 0-2, retained messages, wills (with will delay), persistent sessions, shared subscriptions, subscription identifiers, topic aliases and message expiry. Listeners for MQTT, MQTT over TLS (client certificates, certificate name as user name), WebSockets, secure WebSockets and Unix sockets, each with an optional mount point and connection limit. Users are the `remoteuser` users of the configuration, as in the VSCP TCP/IP daemon (argon2 passwords from vscp-mkpasswd, privileges, allowed remotes, allowed events and filters), plus Mosquitto password files. ACLs as JSON or a Mosquitto ACL file, VSCP send and receive rights for VSCP event payloads, $SYS topics, persistence to disk, and bridges to other brokers. See docs/internal_mqtt_broker.md
 - Build: needs libsodium (libsodium-dev, Homebrew libsodium, vcpkg libsodium) and C++17
-- Tests: unit tests of the broker and tests against the running daemon with the Mosquitto clients (`-DMQTTVSCPD_BUILD_TESTS=ON`, `ctest`); CI on Linux runs them
+- Broker: MQTT 5 enhanced authentication with SCRAM-SHA-512 and re-authentication, for `$7$` password-file users and dynamic security clients
+- Broker: TLS-PSK listeners (`psk-hint`, `psk-file`, PSK identity as user name); bridges can use TLS-PSK too
+- Broker: users, ACLs and PSK keys per listener (`per-listener-settings`)
+- Broker: dynamic security compatible with Mosquitto's plugin: clients, groups, roles and default access managed with `mosquitto_ctrl dynsec` over `$CONTROL/dynamic-security/v1`, kept in Mosquitto's JSON file format
+- Broker: plugins, shared libraries with a C interface (`src/broker/vscp_broker_plugin.h`) that check logins, topic access, unsubscribes and messages, and get client events
+- Broker: Mosquitto bridges that connect with `try_private` get no loops and the retain flag as published
+- Broker: bridges with several addresses (`addresses`, `round-robin`), the start types `automatic`, `lazy` (`threshold`, `idle-timeout`) and `once`, and a queue for messages while the bridge is down (`queue-size`)
+- New: `systemctl reload mqttvscpd` (SIGHUP) reloads the users, password, ACL and PSK files of the internal broker; clients of removed users are disconnected and the others get their new rights. SIGHUP used to stop the daemon
+- New: when the MQTT broker can not be reached at start, the daemon and each driver try again (every 2 s, doubling up to 60 s) instead of stopping
+- Fix: the rights `l2ctrl-events` and `hlo-events` are separate bits: `hlo-events` is 0x00080000 (it was 0x00040000, the same as `l2ctrl-events`). The `driver` privilege has both; `user` has `l2ctrl-events` only. The VSCP TCP/IP daemon got the same change
+- Fix: build against vscp 03b5b5ce (was dedd2a08b): the MQTT client frees its libmosquitto connection when it disconnects or is deleted (it was never freed), and can connect again after a failed connect
+- Fix: compiler warnings in the daemon (unused callbacks and variables)
+- debug/linux/mqttvscpd.json has a `remoteuser` and a (disabled) `broker` block for development
+- Tests: unit tests of the broker and tests against the running daemon with the Mosquitto clients (`-DMQTTVSCPD_BUILD_TESTS=ON`, `ctest`); CI runs them on Linux, macOS and Windows
 
 ## v26.12.145 - 2026-12-23
 

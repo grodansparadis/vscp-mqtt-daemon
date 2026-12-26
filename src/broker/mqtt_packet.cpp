@@ -702,6 +702,11 @@ decodeConnect(const RawPacket &raw, ConnectPacket &pkt, DecodeError &err)
   if (!r.utf8(pkt.protocolName) || !r.r8(level)) {
     return fail(err, "Bad protocol name");
   }
+  // A Mosquitto bridge with try_private sets bit 7 of the level
+  if ((level & 0x80) && ((level & 0x7F) == MQTT_V31 || (level & 0x7F) == MQTT_V311 || (level & 0x7F) == MQTT_V5)) {
+    pkt.bridge = true;
+    level &= 0x7F;
+  }
   pkt.version = level;
   if (!((pkt.protocolName == "MQIsdp" && level == MQTT_V31) ||
         (pkt.protocolName == "MQTT" && (level == MQTT_V311 || level == MQTT_V5)))) {
@@ -947,6 +952,24 @@ decodeAuth(const RawPacket &raw, AuthPacket &pkt, DecodeError &err)
   }
   if (!r.atEnd()) {
     return fail(err, "Bytes after AUTH");
+  }
+  return true;
+}
+
+bool
+decodeConnack(const RawPacket &raw, uint8_t version, ConnackPacket &pkt, DecodeError &err)
+{
+  if (raw.type != CONNACK || raw.flags != 0) {
+    return fail(err, "Not a CONNACK");
+  }
+  Reader r(raw.body);
+  uint8_t flags;
+  if (!r.r8(flags) || !r.r8(pkt.reason)) {
+    return fail(err, "Short CONNACK");
+  }
+  pkt.sessionPresent = (flags & 1) != 0;
+  if (version == MQTT_V5 && !r.atEnd() && !decodeProperties(r, CTX(CONNACK), pkt.props, err)) {
+    return false;
   }
   return true;
 }

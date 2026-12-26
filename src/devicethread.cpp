@@ -58,6 +58,7 @@
 #include <canal-macro.h>
 #include <controlobject.h>
 #include <devicelist.h>
+#include <mqttretry.h>
 #include <level2drvdef.h>
 #include <vscp.h>
 #include <vscphelper.h>
@@ -441,8 +442,10 @@ deviceThread(void *pData)
 
     // Connect to server
     spdlog::trace("Devicethread: Connecting to MQTT broker for level I driver.");
-    if (VSCP_ERROR_SUCCESS != pDeviceItem->m_mqttClient.connect()) {
-      spdlog::error("Devicethread: Failed to connect to MQTT client level I driver.");
+    if (!mqttConnectWithRetry(pDeviceItem->m_mqttClient, pDeviceItem->m_bQuit, pDeviceItem->m_strName)) {
+      spdlog::info("Devicethread: {} stopped before it could connect to the MQTT broker.", pDeviceItem->m_strName);
+      pDeviceItem->m_proc_CanalClose(pDeviceItem->m_openHandle);
+      pDeviceItem->m_openHandle = 0;
       dlclose(hdll);
       return NULL;
     }
@@ -771,8 +774,8 @@ deviceThread(void *pData)
     // Connect to server - after open so the receive callback
     // never sees an invalid driver handle
     spdlog::trace("{}: [Device tread] Connecting to MQTT client for level II driver.", pDeviceItem->m_strName);
-    if (VSCP_ERROR_SUCCESS != pDeviceItem->m_mqttClient.connect()) {
-      spdlog::error("{}: [Device tread] Failed to connect to MQTT client for level II driver.", pDeviceItem->m_strName);
+    if (!mqttConnectWithRetry(pDeviceItem->m_mqttClient, pDeviceItem->m_bQuit, pDeviceItem->m_strName)) {
+      spdlog::info("{}: [Device tread] stopped before it could connect to the MQTT broker.", pDeviceItem->m_strName);
       pDeviceItem->m_proc_VSCPClose(pDeviceItem->m_openHandle);
       pDeviceItem->m_openHandle = 0;
       dlclose(hdll);

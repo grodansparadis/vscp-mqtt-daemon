@@ -27,7 +27,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-//
 
 #ifndef VSCP_BROKER_MQTT_BRIDGE_H
 #define VSCP_BROKER_MQTT_BRIDGE_H
@@ -35,7 +34,10 @@
 #include "mqtt_broker.h"
 
 #include <atomic>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct mosquitto;
@@ -52,10 +54,20 @@ struct BridgeTopic {
   std::string remotePrefix;
 };
 
+struct BridgeAddress {
+  std::string host;
+  uint16_t port = 1883;
+};
+
 struct BridgeConfig {
+  enum StartType { START_AUTOMATIC, START_LAZY, START_ONCE };
   std::string name;
-  std::string address;
-  uint16_t port           = 1883;
+  std::vector<BridgeAddress> addresses; // Tried in turn
+  bool roundRobin         = false;  // false: back to the first address after a lost connection
+  StartType startType     = START_AUTOMATIC;
+  uint32_t threshold      = 10;     // Lazy: connect when this many messages wait
+  uint32_t idleTimeout    = 60;     // Lazy: disconnect after this many seconds without messages
+  uint32_t queueSize      = 1000;   // Messages kept while the bridge is down (oldest dropped)
   int protocolVersion     = 311; // 31, 311 or 5
   std::string clientId;          // Default: <hostname>.<name>
   std::string username;
@@ -70,6 +82,7 @@ struct BridgeConfig {
   // TLS
   bool tls                = false;
   std::string caFile, caPath, certFile, keyFile, tlsVersion, ciphers;
+  std::string pskIdentity, psk;    // TLS-PSK instead of certificates (psk in hex)
   bool insecure           = false;
   std::vector<BridgeTopic> topics;
 };
@@ -87,19 +100,45 @@ public:
 
   bool isConnected(void) const { return m_connected; }
   const BridgeConfig &config(void) const { return m_cfg; }
+  /// The address in use or tried next
+  BridgeAddress currentAddress(void) const;
+  size_t queued(void) const;
 
 private:
   static void onConnect(struct mosquitto *m, void *obj, int rc);
   static void onDisconnect(struct mosquitto *m, void *obj, int rc);
   static void onMessage(struct mosquitto *m, void *obj, const struct mosquitto_message *msg);
 
+  void run(void);
+  bool shouldConnect(int64_t now);
+  void sendQueued(void);
   void notify(bool up);
 
   Broker &m_broker;
   BridgeConfig m_cfg;
   struct mosquitto *m_mosq = nullptr;
   std::atomic<bool> m_connected{ false };
-  bool m_started = false;
+  std::atomic<bool> m_quit{ false };
+  std::thread m_thread;
+
+  // Loop thread state
+  size_t m_addrIndex      = 0;
+  bool m_socketOpen       = false;
+  bool m_everConnected    = false;  // start type once: no reconnect after that
+  bool m_gaveUp           = false;
+  uint32_t m_backoff      = 0;
+  int64_t m_nextAttempt   = 0;      // ms
+  std::atomic<int64_t> m_lastActivity{ 0 }; // ms, for the lazy idle timeout
+
+  struct Out {
+    std::string topic;
+    std::string payload;
+    int qos;
+    bool retain;
+  };
+  mutable std::mutex m_queueMutex;
+  std::deque<Out> m_queue;
+  uint64_t m_dropped = 0;
 };
 
 } // namespace vscpbroker

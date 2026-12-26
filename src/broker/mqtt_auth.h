@@ -42,6 +42,8 @@
 #include <string>
 #include <vector>
 
+#include "mqtt_ext.h"
+
 #include <nlohmann/json.hpp>
 
 #include <vscp.h>
@@ -59,7 +61,7 @@ const uint32_t RIGHT_RCV_EVENT       = 0x00100000;
 const uint32_t RIGHT_SEND_EVENT      = 0x00010000;
 const uint32_t RIGHT_SEND_L1CTRL     = 0x00020000;
 const uint32_t RIGHT_SEND_L2CTRL     = 0x00040000;
-const uint32_t RIGHT_SEND_HLO        = 0x00040000;
+const uint32_t RIGHT_SEND_HLO        = 0x00080000;
 const uint32_t RIGHT_TCPIP           = 0x00000010;
 const uint32_t RIGHT_WEBSOCKET       = 0x00000020;
 const uint32_t RIGHT_WEB             = 0x00000040;
@@ -97,6 +99,7 @@ struct BrokerUser {
   vscpEventFilter filter;
   uint32_t flags  = 0;
   bool loopbackOnly = false;
+  std::string source;     // "config", "password-file", "internal", "dynamic-security", "plugin"
 
   bool can(uint32_t right) const { return (rights & right) == right; }
   bool isAllowedToSendEvent(uint16_t vscpClass, uint16_t vscpType) const;
@@ -105,7 +108,7 @@ struct BrokerUser {
 using BrokerUserPtr = std::shared_ptr<const BrokerUser>;
 
 // Access types for ACL checks
-enum AclAccess : uint8_t { ACL_READ = 1, ACL_WRITE = 2, ACL_SUBSCRIBE = 4, ACL_DENY = 0x80 };
+enum AclAccess : uint8_t { ACL_READ = 1, ACL_WRITE = 2, ACL_SUBSCRIBE = 4, ACL_UNSUBSCRIBE = 8, ACL_DENY = 0x80 };
 
 struct AclRule {
   enum Who { ALL, ANONYMOUS, USER, PATTERN };
@@ -118,6 +121,10 @@ struct AclRule {
 /// Parse "read", "write", "readwrite", "subscribe" or "deny"
 bool
 parseAclAccess(const std::string &str, uint8_t &access);
+
+/// A user made by an extension (plugin, dynamic security): no filter, no remote limits
+BrokerUserPtr
+makeExtensionUser(const std::string &name, uint32_t rights, const std::string &source);
 
 struct AuthResult {
   bool ok        = false;
@@ -165,7 +172,50 @@ public:
   AuthResult authenticate(const std::optional<std::string> &username,
                           const std::optional<std::string> &password,
                           const std::string &remoteAddress,
-                          const std::string &certUser = "");
+                          const std::string &certUser = "",
+                          const std::string &clientId = "");
+
+  /*!
+    The checks of authenticate() except the password, for a user that has
+    proved its identity another way (SCRAM).
+  */
+  AuthResult authorizeUser(const BrokerUserPtr &user, const std::string &remoteAddress) const;
+
+  /*!
+    SCRAM-SHA-512 credentials: users with a PBKDF2-SHA512 ($7$) password
+    hash, and users of the extensions (dynamic security).
+  */
+  bool scramCredentials(const std::string &username,
+                        std::string &salt,
+                        int &iterations,
+                        std::string &saltedPassword,
+                        BrokerUserPtr &user) const;
+
+  /// Extensions (plugins, dynamic security), asked before the built-in users and ACLs
+  void setExtensions(const std::vector<AuthExtensionPtr> &ext);
+  std::vector<AuthExtensionPtr> extensions(void) const;
+
+  /// Extensions' say on a published message (false: drop it)
+  bool messageAllowed(const std::string &clientId,
+                      const std::string &username,
+                      const std::string &topic,
+                      const std::string &payload,
+                      uint8_t qos,
+                      bool retain) const;
+
+  /// Tell the extensions a client connected or disconnected
+  void clientEvent(int event, const std::string &clientId, const std::string &username) const;
+
+  /// TLS-PSK keys: a Mosquitto psk_file ("identity:hexkey" lines)
+  bool loadPskFile(const std::string &path, std::string &error);
+  bool pskKey(const std::string &identity, std::string &key) const;
+  size_t pskCount(void) const;
+
+  /*!
+    Take the users, rules, PSK keys and anonymous settings of other (a
+    freshly loaded configuration). The extensions are kept. Thread safe.
+  */
+  void replaceWith(AuthManager &other);
 
   /*!
     ACL check: may this client read (receive), write (publish) or
@@ -206,6 +256,9 @@ private:
 
   // Successful verifications (argon2 is slow): user -> SHA-256 of password
   std::map<std::string, std::string> m_verified;
+
+  std::vector<AuthExtensionPtr> m_ext;
+  std::map<std::string, std::string> m_psk; // identity -> key
 };
 
 } // namespace vscpbroker

@@ -36,6 +36,7 @@
 
 #include "mqtt_auth.h"
 #include "mqtt_packet.h"
+#include "mqtt_scram.h"
 #include "mqtt_topic.h"
 
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -87,6 +89,7 @@ struct ListenerSettings {
   bool websocket              = false;
   bool tls                    = false;
   int connections             = 0;      // Kept by the core
+  AuthManager *auth           = nullptr; // Users and ACLs of this listener (null: the broker's)
 };
 
 /// A message as routed by the broker
@@ -172,6 +175,31 @@ public:
   /// Disconnect every client (v5 clients get Server shutting down)
   void shutdown(void);
 
+  /*!
+    After the users were reloaded: give each client its user as it is now,
+    and disconnect the clients whose user is gone or may no longer connect
+    from where it is. Broker thread.
+  */
+  void refreshUsers(void);
+
+  /// Disconnect the clients of a user (dynamic security). Broker thread.
+  size_t disconnectUser(const std::string &username, uint8_t reason = 0x98);
+
+  /*!
+    Messages to "$CONTROL/..." topics go to this handler (dynamic security)
+    and not to subscribers. It returns false for topics it does not serve.
+    user is the publisher's user (null for anonymous).
+  */
+  using ControlHandler = std::function<bool(const BrokerUserPtr &user,
+                                            const std::string &username,
+                                            const std::string &clientId,
+                                            const std::string &topic,
+                                            const std::string &payload)>;
+  void setControlHandler(ControlHandler fn) { m_controlHandler = fn; }
+
+  /// The users and ACLs for a session read from the state file (by listener name)
+  void setAuthResolver(std::function<AuthManager *(const std::string &listener)> fn) { m_authResolver = fn; }
+
   /// Persistence (JSON): retained messages and persistent sessions
   bool saveState(const std::string &path, std::string &error);
   bool loadState(const std::string &path, std::string &error);
@@ -181,6 +209,8 @@ public:
   size_t retainedCount(void) const { return m_retained.size(); }
   size_t subscriptionCount(void) const { return m_tree.size(); }
   const BrokerSettings &settings(void) const { return m_settings; }
+  /// The broker's users and ACLs (listeners may have their own)
+  AuthManager &auth(void) { return m_auth; }
 
   /// Current time sources (overridable for tests)
   std::function<int64_t()> nowMs;   // Monotonic milliseconds
@@ -215,6 +245,8 @@ public:
 
   struct Session {
     std::string clientId;
+    AuthManager *auth = nullptr;   // Users and ACLs (the listener's)
+    std::string listenerName;
     std::string username;
     BrokerUserPtr user;
     std::string mountPoint;
@@ -231,6 +263,7 @@ public:
     // A will waiting for its delay
     std::optional<Message> pendingWill;
     int64_t willAt = 0;                 // Unix seconds
+    bool isBridge  = false;             // Connected as a Mosquitto bridge (try_private)
   };
 
   struct Connection {
@@ -255,6 +288,13 @@ public:
     bool requestProblemInfo   = true;
     std::optional<Will> will;
     uint32_t sessionExpiry    = 0;
+    bool isBridge             = false;  // A Mosquitto bridge (protocol level with 0x80)
+    // MQTT 5 enhanced authentication
+    std::string authMethod;
+    std::shared_ptr<ScramServer> scram;
+    std::optional<ConnectPacket> pendingConnect;
+    BrokerUserPtr scramUser;
+    bool reauthenticating     = false;
   };
 
 private:
@@ -266,6 +306,10 @@ private:
   void handleSubscribe(Connection *c, const RawPacket &raw);
   void handleUnsubscribe(Connection *c, const RawPacket &raw);
   void handleDisconnect(Connection *c, const RawPacket &raw);
+  void handleAuth(Connection *c, const RawPacket &raw);
+  void continueConnect(Connection *c, ConnectPacket &pkt, const AuthResult &auth, const std::string &username, const Properties &authProps);
+  AuthManager &authOf(const Connection *c) { return (c->listener && c->listener->auth) ? *c->listener->auth : m_auth; }
+  AuthManager &authOf(const Session *s) { return s->auth ? *s->auth : m_auth; }
 
   void sendConnackError(Connection *c, uint8_t version, uint8_t reason, const std::string &text);
   void protocolClose(Connection *c, uint8_t reason, const std::string &text);
@@ -295,6 +339,8 @@ private:
 
   BrokerSettings m_settings;
   AuthManager &m_auth;
+  ControlHandler m_controlHandler;
+  std::function<AuthManager *(const std::string &)> m_authResolver;
   std::set<Connection *> m_connections;
   std::map<std::string, std::unique_ptr<Session>> m_sessions;
   SubscriptionTree m_tree;

@@ -558,7 +558,9 @@ This setting together with **topic-daemon-base** as prefix will construct the to
 
 Default is *discovery* whish will give the topic *vscp-daemon({{guid}}/discovery*
 
-### **reconnet**
+### **reconnect**
+
+These settings are for a connection that is lost. When the broker can not be reached at start, the daemon (and each driver) does not stop: it tries again after 2 seconds, then 4, 8 and so on up to 60 seconds between attempts, until the broker answers. The log tells about each attempt.
 
 ### delay :id=config-mqtt-reconnect-delay
 If a connection is broken this is the time in seconds the client will wait until it tries to connect the MQTT broker again.

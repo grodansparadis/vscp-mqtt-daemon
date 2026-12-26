@@ -55,8 +55,8 @@ endif()
 #   curl -sL https://codeload.github.com/grodansparadis/vscp/tar.gz/<commit> | sha256sum
 FetchContent_Declare(
     vscp
-    URL https://codeload.github.com/grodansparadis/vscp/tar.gz/dedd2a08be5543832ff1e5f6293178662f2ad238
-    URL_HASH SHA256=6a61f855c79a44e124262b80cbc44ecde5ad52f7ab4128eb4b2bd9ca729cc857
+    URL https://codeload.github.com/grodansparadis/vscp/tar.gz/03b5b5ce9ffcee81df2413b6f80b65796431f4ca
+    URL_HASH SHA256=3227324c3baa91e6efc2a070e2746b7b1bc5c9eb37b8e2679f2dfb78f376b209
     ${VSCP_FETCH_CONTENT_OPTIONS}
 )
 FetchContent_MakeAvailable(vscp)
@@ -96,6 +96,10 @@ set(MQTTVSCPD_BROKER_SOURCES
     src/broker/mqtt_packet.cpp
     src/broker/mqtt_topic.cpp
     src/broker/mqtt_auth.cpp
+    src/broker/mqtt_crypto.cpp
+    src/broker/mqtt_scram.cpp
+    src/broker/mqtt_dynsec.cpp
+    src/broker/mqtt_plugin.cpp
     src/broker/mqtt_broker.cpp
     src/broker/mqtt_server.cpp
     src/broker/mqtt_bridge.cpp
@@ -154,7 +158,7 @@ if(WIN32)
     endif()
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(mqttvscpd_broker PUBLIC Threads::Threads)
+    target_link_libraries(mqttvscpd_broker PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 add_executable(mqttvscpd ${MQTTVSCPD_SOURCES})

@@ -205,6 +205,7 @@ struct ConnectPacket {
   std::optional<Will> will;
   std::optional<std::string> username;
   std::optional<std::string> password;
+  bool bridge = false; // Protocol level with bit 7 set (a Mosquitto bridge, try_private)
 };
 
 struct PublishPacket {
@@ -252,6 +253,13 @@ struct DisconnectPacket {
 
 struct AuthPacket {
   uint8_t reason = RC_SUCCESS;
+  Properties props;
+};
+
+// CONNACK as a client sees it (tests and tools)
+struct ConnackPacket {
+  bool sessionPresent = false;
+  uint8_t reason      = RC_SUCCESS; // v3: the return code
   Properties props;
 };
 
@@ -306,6 +314,8 @@ bool
 decodeDisconnect(const RawPacket &raw, uint8_t version, DisconnectPacket &pkt, DecodeError &err);
 bool
 decodeAuth(const RawPacket &raw, AuthPacket &pkt, DecodeError &err);
+bool
+decodeConnack(const RawPacket &raw, uint8_t version, ConnackPacket &pkt, DecodeError &err);
 
 // Encoders: return the whole packet
 std::string

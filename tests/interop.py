@@ -125,6 +125,17 @@ class Daemon:
             json.dump(cfg, f, indent=2)
         self.proc = None
 
+    def start_noport(self):
+        self.out = open(os.path.join(self.dir, "out.log"), "a")
+        self.proc = subprocess.Popen([DAEMON, "-s", "-r", self.dir + "/", "-c", self.cfgfile], stdout=self.out, stderr=subprocess.STDOUT)
+
+    def log(self):
+        try:
+            with open(os.path.join(self.dir, "out.log"), errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
     def start(self, port):
         self.out = open(os.path.join(self.dir, "out.log"), "a")
         self.proc = subprocess.Popen([DAEMON, "-s", "-r", self.dir + "/", "-c", self.cfgfile], stdout=self.out, stderr=subprocess.STDOUT)
@@ -244,6 +255,137 @@ def mqtt_packet(first, body):
 
 
 # ---------------------------------------------------------------------------
+
+
+def wait_until(cond, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return cond()
+
+
+def extras():
+    """TLS-PSK, dynamic security with mosquitto_ctrl, SIGHUP reload, connect retry."""
+    p_c, p_psk, p_ext = free_port(), free_port(), free_port()
+    cdir = os.path.join(WORK, "c-files")
+    os.makedirs(cdir, exist_ok=True)
+    pskfile = os.path.join(cdir, "psk")
+    with open(pskfile, "w") as f:
+        f.write("sensor:00112233445566778899aabbccddeeff\n")
+    pwfile = os.path.join(cdir, "passwd")
+    alice_hash = ALICE.split(":", 1)[1]
+    with open(pwfile, "w") as f:
+        f.write(ALICE + "\n" + "sensor:" + alice_hash + "\n")
+    broker = {
+        "enable": True,
+        "allow-anonymous": False,
+        "password-file": pwfile,
+        "psk-file": pskfile,
+        "listeners": [
+            {"type": "mqtt", "address": "127.0.0.1", "port": p_c},
+            {"type": "mqtts", "address": "127.0.0.1", "port": p_psk, "psk-hint": "vscp",
+             "use-identity-as-username": True}
+        ],
+        "dynamic-security": {"file": os.path.join(cdir, "dynsec.json"),
+                             "admin-username": "dsadmin", "admin-password": "dspw"}
+    }
+    c = Daemon("c", broker)
+    print("Daemon C: TLS-PSK, dynamic security, reload")
+    if not c.start(p_c):
+        check("daemon C started", False)
+        return
+    try:
+        C = ["-h", "127.0.0.1", "-p", str(p_c)]
+        ADMIN = C + ["-u", "admin", "-P", "secret"]
+
+        _, hout, herr = run(["mosquitto_pub", "--help"])
+        if "--psk" in hout + herr:
+            PSK = ["-h", "127.0.0.1", "-p", str(p_psk), "--psk-identity", "sensor"]
+            s = sub_start(ADMIN + ["-t", "psk/t", "-C", "1", "-W", "5"])
+            rc, _, err = run(["mosquitto_pub"] + PSK + ["--psk", "00112233445566778899aabbccddeeff",
+                                                       "-t", "psk/t", "-m", "pre-shared"])
+            out, _ = sub_end(s)
+            check("TLS-PSK client (identity as user name)", rc == 0 and out.strip() == "pre-shared", err + out)
+            rc, _, err = run(["mosquitto_pub"] + PSK + ["--psk", "ffeeddccbbaa99887766554433221100",
+                                                       "-t", "psk/t", "-m", "x"])
+            check("TLS-PSK wrong key refused", rc != 0, err)
+        else:
+            print("  skip TLS-PSK (mosquitto clients without --psk)")
+
+        if shutil.which("mosquitto_ctrl"):
+            CTRL = ["mosquitto_ctrl", "-h", "127.0.0.1", "-p", str(p_c), "-u", "dsadmin", "-P", "dspw", "dynsec"]
+            rc, out, err = run(CTRL + ["createClient", "carol", "-p", "carolpw"])
+            check("mosquitto_ctrl dynsec createClient", rc == 0, out + err)
+            run(CTRL + ["createRole", "writer"])
+            rc, out, err = run(CTRL + ["addRoleACL", "writer", "publishClientSend", "carol/#", "allow"])
+            check("mosquitto_ctrl dynsec addRoleACL", rc == 0, out + err)
+            rc, out, err = run(CTRL + ["addClientRole", "carol", "writer"])
+            check("mosquitto_ctrl dynsec addClientRole", rc == 0, out + err)
+            rc, out, err = run(CTRL + ["listClients"])
+            check("mosquitto_ctrl dynsec listClients", "carol" in out and "dsadmin" in out, out + err)
+            rc, out, err = run(CTRL + ["getClient", "carol"])
+            check("mosquitto_ctrl dynsec getClient", "writer" in out, out + err)
+            CAROL = C + ["-u", "carol", "-P", "carolpw"]
+            s = sub_start(ADMIN + ["-t", "carol/#", "-t", "other/#", "-W", "4", "-v"])
+            run(["mosquitto_pub"] + CAROL + ["-t", "carol/x", "-m", "mine"])
+            run(["mosquitto_pub"] + CAROL + ["-t", "other/x", "-m", "not-mine"])
+            out, _ = sub_end(s)
+            check("dynamic security client and role ACL", out.strip() == "carol/x mine", out)
+            rc, out, err = run(["mosquitto_ctrl", "-h", "127.0.0.1", "-p", str(p_c), "-u", "carol", "-P", "carolpw",
+                                "dynsec", "listClients"], timeout=6)
+            check("non-admin can not use dynamic security", "carol" not in out, out + err)
+            run(CTRL + ["disableClient", "carol"])
+            rc, _, err = run(["mosquitto_pub"] + CAROL + ["-t", "carol/x", "-m", "x"])
+            check("disabled dynamic security client refused", rc != 0, err)
+        else:
+            print("  skip dynamic security (no mosquitto_ctrl)")
+
+        if os.name != "nt":
+            ALICE_C = C + ["-u", "alice", "-P", "alicepw"]
+            rc, _, err = run(["mosquitto_pub"] + ALICE_C + ["-t", "x", "-m", "x"])
+            check("alice before reload", rc == 0, err)
+            s = subprocess.Popen(["mosquitto_sub"] + ALICE_C + ["-V", "5", "-t", "x", "-W", "15"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.8)
+            with open(pwfile, "w") as f:
+                f.write("sensor:" + alice_hash + "\n")
+            c.proc.send_signal(signal.SIGHUP)
+            check("reload logged", wait_until(lambda: "users and ACLs reloaded" in c.log(), 5), c.log()[-500:])
+            check("daemon still running after SIGHUP", c.proc.poll() is None)
+            check("connected client of a removed user disconnected", wait_until(lambda: s.poll() is not None, 6))
+            if s.poll() is None:
+                s.kill()
+            s.communicate()
+            rc, _, err = run(["mosquitto_pub"] + ALICE_C + ["-t", "x", "-m", "x"])
+            check("removed user refused after reload", rc != 0, err)
+            rc, _, err = run(["mosquitto_pub"] + ADMIN + ["-t", "x", "-m", "x"])
+            check("other users still work after reload", rc == 0, err)
+    finally:
+        c.stop()
+
+    print("Daemon D: external broker not reachable at start")
+    d = Daemon("d", {"enable": False}, mqtt={"host": "mqtt://127.0.0.1", "port": p_ext, "clientid": "mqttvscpd-d",
+                                               "subscribe": [{"topic": "vscp/#", "qos": 0, "format": "auto"}]},
+               users=False)
+    d.start_noport()
+    try:
+        time.sleep(4)
+        check("daemon waits for the broker instead of exiting", d.proc.poll() is None, d.log()[-800:])
+        e = Daemon("e", {"enable": True, "allow-anonymous": True, "anonymous-rights": "admin",
+                         "listeners": [{"type": "mqtt", "address": "127.0.0.1", "port": p_ext}]}, users=False)
+        if e.start(p_ext):
+            try:
+                check("daemon connects when the broker comes up",
+                      wait_until(lambda: "connected to the MQTT broker" in d.log(), 20), d.log()[-800:])
+            finally:
+                e.stop()
+        else:
+            check("daemon E started", False)
+    finally:
+        d.stop()
+    check("waiting daemon stops on SIGTERM", d.proc is None)
 
 
 def main():
@@ -490,6 +632,8 @@ def main():
     finally:
         if a.proc:
             a.stop()
+
+    extras()
 
     print("\n%d passed, %d failed" % (passes, len(failures)))
     if failures:

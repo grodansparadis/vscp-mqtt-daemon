@@ -83,6 +83,7 @@
 #include <crc.h>
 #include <devicelist.h>
 #include <devicethread.h>
+#include <mqttretry.h>
 #include <randpassword.h>
 #include <version.h>
 #include <vscp.h>
@@ -132,139 +133,6 @@ foo(const int i)
 extern uint8_t __vscp_key[32]; // (256 bits / 32 bytes)
 
 // Prototypes
-
-//////////////////////////////////////////////////////////////////////
-//                         Callbacks
-//////////////////////////////////////////////////////////////////////
-
-///////////////////////////////////////////////////////////////////////////////
-// mqtt_log_callback
-//
-
-static void
-mqtt_log_callback(struct mosquitto *mosq, void *pData, int level, const char *logmsg)
-{
-  // Check pointers
-  if (nullptr == mosq) {
-    return;
-  }
-  if (nullptr == pData) {
-    return;
-  }
-
-  CControlObject *pObj = reinterpret_cast<CControlObject *>(pData);
-
-  {
-    char buf[80];
-    time_t tm;
-    time(&tm);
-    vscp_getTimeString(buf, sizeof(buf), &tm);
-
-    if (spdlog::get("logger") != nullptr) {
-      spdlog::trace("MQTT log: {}", logmsg);
-    }
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// mqtt_on_connect
-//
-
-static void
-mqtt_on_connect(struct mosquitto *mosq, void *pData, int rv)
-{
-  // Check pointers
-  if (nullptr == mosq) {
-    return;
-  }
-  if (nullptr == pData) {
-    return;
-  }
-
-  CControlObject *pObj = reinterpret_cast<CControlObject *>(pData);
-
-  {
-    if (spdlog::get("logger") != nullptr) {
-      spdlog::debug("MQTT connect:");
-    }
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// mqtt_on_disconnect
-//
-
-static void
-mqtt_on_disconnect(struct mosquitto *mosq, void *pData, int rv)
-{
-  // Check pointers
-  if (nullptr == mosq) {
-    return;
-  }
-  if (nullptr == pData) {
-    return;
-  }
-
-  CControlObject *pObj = reinterpret_cast<CControlObject *>(pData);
-
-  {
-    if (spdlog::get("logger") != nullptr) {
-      spdlog::debug("MQTT disconnect:");
-    }
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// mqtt_on_message
-//
-
-static void
-mqtt_on_message(struct mosquitto *mosq, void *pData, const struct mosquitto_message *pMsg)
-{
-  // Check pointers
-  if (nullptr == mosq) {
-    return;
-  }
-  if (nullptr == pData) {
-    return;
-  }
-  if (nullptr == pMsg) {
-    return;
-  }
-
-  CControlObject *pObj = reinterpret_cast<CControlObject *>(pData);
-  std::string payload((const char *) pMsg->payload, pMsg->payloadlen); // String payload
-
-  {
-    if (spdlog::get("logger") != nullptr) {
-      spdlog::trace("MQTT Message: Topic = [{}] - Payload: [{}]", pMsg->topic, payload);
-    }
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// mqtt_on_publish
-//
-
-static void
-mqtt_on_publish(struct mosquitto *mosq, void *pData, int mid)
-{
-  // Check pointers
-  if (nullptr == mosq) {
-    return;
-  }
-  if (nullptr == pData) {
-    return;
-  }
-
-  CControlObject *pObj = reinterpret_cast<CControlObject *>(pData);
-
-  {
-    if (spdlog::get("logger") != nullptr) {
-      spdlog::trace("MQTT Publish: message id = {}", mid);
-    }
-  }
-}
 
 // ----------------------------------------------------------------------------
 
@@ -422,6 +290,7 @@ CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
   spdlog::debug("Reading configuration file");
 
   // Read configuration
+  m_configFile = strcfgfile;
   if (!readConfiguration(strcfgfile)) {
     spdlog::critical("Unable to open/parse/read configuration file. Can't initialize! Path ={}", strcfgfile.c_str());
     return FALSE;
@@ -633,6 +502,41 @@ CControlObject::startBroker(void)
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// reloadConfiguration
+//
+
+void
+CControlObject::reloadConfiguration(void)
+{
+  spdlog::info("controlobject: reloading {}", m_configFile);
+  json j;
+  try {
+    std::ifstream in(m_configFile, std::ifstream::in);
+    in >> j;
+  }
+  catch (...) {
+    spdlog::error("controlobject: reload: can not parse {}; the old configuration is kept.", m_configFile);
+    return;
+  }
+  if (!m_broker.isEnabled() && !(j.contains("broker") && j["broker"].is_object() && j["broker"].value("enable", false))) {
+    spdlog::info("controlobject: reload: the internal broker is not used, nothing to reload.");
+    return;
+  }
+  std::string error;
+  std::vector<std::string> changes;
+  if (!m_broker.reload(j.contains("broker") ? j["broker"] : json(),
+                       j.contains("remoteuser") ? j["remoteuser"] : json(),
+                       error,
+                       &changes)) {
+    spdlog::error("controlobject: reload: {}; the old configuration is kept.", error);
+    return;
+  }
+  for (auto const &c : changes) {
+    spdlog::warn("controlobject: reload: changes of {} need a restart", c);
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // init_mqtt
 //
 // Initialize MQTT sub system
@@ -666,9 +570,13 @@ CControlObject::init_mqtt()
   // Add class/type tokens
   m_mqttClient.setTokenMaps(&m_map_class_id2Token, &m_map_type_id2Token);
 
-  // Connect to server
-  if (VSCP_ERROR_SUCCESS != m_mqttClient.connect()) {
-    spdlog::error("Failed to connect to the MQTT broker. Check the host, port and credentials in the mqtt section of the configuration.");
+  // Connect to server: keep trying while the broker can not be reached
+  if (!mqttConnectWithRetry(m_mqttClient, m_bQuit, "controlobject", []() {
+#ifdef WITH_SYSTEMD
+        sd_notify(0, "WATCHDOG=1");
+#endif
+      })) {
+    spdlog::info("controlobject: stopped before the MQTT broker could be reached.");
     return false;
   }
 
@@ -941,6 +849,10 @@ CControlObject::run(void)
 
   while (!m_bQuit) {
 
+    if (m_bReload.exchange(false)) {
+      reloadConfiguration();
+    }
+
     clock_gettime(CLOCK_REALTIME, &now);
 
     // We send heartbeat every minute
@@ -989,7 +901,6 @@ CControlObject::run(void)
 bool
 CControlObject::sendEvent(vscpEventEx *pex)
 {
-  uint8_t *pbuf = NULL; // Used for binary payload
   std::string strPayload;
   std::string strTopic;
 

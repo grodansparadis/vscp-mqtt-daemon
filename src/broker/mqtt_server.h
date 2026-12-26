@@ -58,6 +58,7 @@ struct TlsSettings {
   std::string minVersion = "tlsv1.2"; // tlsv1.2 or tlsv1.3
   bool requireCertificate = false;
   std::string identityField = "cn";   // "cn" or "subject" (use-identity-as-username)
+  std::string pskHint;         // TLS-PSK: set to enable PSK (keys from the psk-file)
 };
 
 struct ListenerConfig {

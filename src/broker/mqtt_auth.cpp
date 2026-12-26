@@ -43,6 +43,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include "mqtt_crypto.h"
 #include <sodium.h>
 
 #include <vscp-class.h>
@@ -367,6 +368,17 @@ verifyPasswordHash(const std::string &hash, const std::string &password)
 // BrokerUser
 //
 
+BrokerUserPtr
+makeExtensionUser(const std::string &name, uint32_t rights, const std::string &source)
+{
+  auto u    = std::make_shared<BrokerUser>();
+  u->name   = name;
+  u->rights = rights;
+  u->source = source;
+  vscp_clearVSCPFilter(&u->filter);
+  return u;
+}
+
 bool
 BrokerUser::isAllowedToSendEvent(uint16_t vscpClass, uint16_t vscpType) const
 {
@@ -476,6 +488,7 @@ AuthManager::loadRemoteUsers(const nlohmann::json &arr, std::string &error)
     };
     auto user          = std::make_shared<BrokerUser>();
     user->name         = str("username");
+    user->source       = "config";
     user->passwordHash = str("password");
     if (user->name.empty() || user->passwordHash.empty()) {
       continue; // As the TCP/IP daemon: users without a name or password are skipped
@@ -524,6 +537,7 @@ AuthManager::loadPasswordFile(const std::string &path, std::string &error)
     }
     auto user          = std::make_shared<BrokerUser>();
     user->name         = line.substr(0, colon);
+    user->source       = "password-file";
     user->passwordHash = line.substr(colon + 1);
     user->rights       = RIGHTS_USER;
     vscp_clearVSCPFilter(&user->filter);
@@ -662,6 +676,7 @@ AuthManager::addInternalUser(const std::string &name, const std::string &secret,
   user->plainSecret  = secret;
   user->rights       = rights;
   user->loopbackOnly = true;
+  user->source       = "internal";
   vscp_clearVSCPFilter(&user->filter);
   std::lock_guard<std::mutex> lock(m_mutex);
   m_users[name] = user;
@@ -671,10 +686,43 @@ AuthResult
 AuthManager::authenticate(const std::optional<std::string> &username,
                           const std::optional<std::string> &password,
                           const std::string &remoteAddress,
-                          const std::string &certUser)
+                          const std::string &certUser,
+                          const std::string &clientId)
 {
   AuthResult res;
   std::string name = certUser.empty() ? username.value_or("") : certUser;
+
+  BrokerUserPtr user;
+  std::vector<AuthExtensionPtr> ext;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_users.find(name);
+    if (it != m_users.end()) {
+      user = it->second;
+    }
+    ext = m_ext;
+  }
+
+  // Extensions first (not for the daemon's own user)
+  if (!(user && user->loopbackOnly)) {
+    for (auto const &e : ext) {
+      BrokerUserPtr extUser;
+      ExtDecision d = e->authenticate(clientId, name, certUser.empty() ? password : std::nullopt, remoteAddress, extUser);
+      if (d == EXT_DENY) {
+        res.reason = name.empty() ? RC_NOT_AUTHORIZED : RC_BAD_USERNAME_OR_PASSWORD;
+        res.text   = e->name() + " refused " + (name.empty() ? std::string("an anonymous client") : name);
+        return res;
+      }
+      if (d == EXT_ALLOW) {
+        if (!extUser && !name.empty()) {
+          extUser = makeExtensionUser(name, RIGHTS_USER, "plugin");
+        }
+        res.ok   = true;
+        res.user = extUser;
+        return res;
+      }
+    }
+  }
 
   if (name.empty()) {
     if (!m_allowAnonymous) {
@@ -686,33 +734,15 @@ AuthManager::authenticate(const std::optional<std::string> &username,
     return res;
   }
 
-  BrokerUserPtr user;
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_users.find(name);
-    if (it != m_users.end()) {
-      user = it->second;
-    }
-  }
   if (!user) {
     res.reason = RC_BAD_USERNAME_OR_PASSWORD;
     res.text   = "Unknown user " + name;
     return res;
   }
 
-  if (user->loopbackOnly) {
-    bool loopback = remoteAddress.empty() || remoteAddress == "::1" ||
-                    remoteAddress.compare(0, 4, "127.") == 0 || remoteAddress.compare(0, 11, "::ffff:127.") == 0;
-    if (!loopback) {
-      res.reason = RC_NOT_AUTHORIZED;
-      res.text   = "Internal user from a remote address";
-      return res;
-    }
-  }
-  else if (!isRemoteAllowed(user->remotes, remoteAddress)) {
-    res.reason = RC_NOT_AUTHORIZED;
-    res.text   = "User " + name + " is not allowed to connect from " + remoteAddress;
-    return res;
+  AuthResult where = authorizeUser(user, remoteAddress);
+  if (!where.ok) {
+    return where;
   }
 
   if (certUser.empty()) {
@@ -747,6 +777,184 @@ AuthManager::authenticate(const std::optional<std::string> &username,
   return res;
 }
 
+AuthResult
+AuthManager::authorizeUser(const BrokerUserPtr &user, const std::string &remoteAddress) const
+{
+  AuthResult res;
+  if (!user) {
+    res.reason = RC_NOT_AUTHORIZED;
+    res.text   = "No user";
+    return res;
+  }
+  if (user->loopbackOnly) {
+    bool loopback = remoteAddress.empty() || remoteAddress == "::1" ||
+                    remoteAddress.compare(0, 4, "127.") == 0 || remoteAddress.compare(0, 11, "::ffff:127.") == 0;
+    if (!loopback) {
+      res.reason = RC_NOT_AUTHORIZED;
+      res.text   = "Internal user from a remote address";
+      return res;
+    }
+  }
+  else if (!isRemoteAllowed(user->remotes, remoteAddress)) {
+    res.reason = RC_NOT_AUTHORIZED;
+    res.text   = "User " + user->name + " is not allowed to connect from " + remoteAddress;
+    return res;
+  }
+  res.ok   = true;
+  res.user = user;
+  return res;
+}
+
+bool
+AuthManager::scramCredentials(const std::string &username,
+                              std::string &salt,
+                              int &iterations,
+                              std::string &saltedPassword,
+                              BrokerUserPtr &user) const
+{
+  std::vector<AuthExtensionPtr> ext;
+  BrokerUserPtr builtIn;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ext     = m_ext;
+    auto it = m_users.find(username);
+    if (it != m_users.end()) {
+      builtIn = it->second;
+    }
+  }
+  for (auto const &e : ext) {
+    if (e->scramCredentials(username, salt, iterations, saltedPassword, user)) {
+      return true;
+    }
+  }
+  if (!builtIn || builtIn->loopbackOnly) {
+    return false;
+  }
+  crypto::Pbkdf2Hash h;
+  if (!crypto::parsePbkdf2Hash(builtIn->passwordHash, h)) {
+    return false; // argon2 or $6$: no SCRAM
+  }
+  salt           = h.salt;
+  iterations     = h.iterations;
+  saltedPassword = h.hash;
+  user           = builtIn;
+  return true;
+}
+
+void
+AuthManager::setExtensions(const std::vector<AuthExtensionPtr> &ext)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_ext = ext;
+}
+
+std::vector<AuthExtensionPtr>
+AuthManager::extensions(void) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_ext;
+}
+
+bool
+AuthManager::messageAllowed(const std::string &clientId,
+                            const std::string &username,
+                            const std::string &topic,
+                            const std::string &payload,
+                            uint8_t qos,
+                            bool retain) const
+{
+  for (auto const &e : extensions()) {
+    ExtDecision d = e->message(clientId, username, topic, payload, qos, retain);
+    if (d == EXT_DENY) {
+      return false;
+    }
+    if (d == EXT_ALLOW) {
+      return true;
+    }
+  }
+  return true;
+}
+
+void
+AuthManager::clientEvent(int event, const std::string &clientId, const std::string &username) const
+{
+  for (auto const &e : extensions()) {
+    e->clientEvent(event, clientId, username);
+  }
+}
+
+bool
+AuthManager::loadPskFile(const std::string &path, std::string &error)
+{
+  std::ifstream in(path);
+  if (!in) {
+    error = "Can not open PSK file " + path;
+    return false;
+  }
+  std::map<std::string, std::string> keys;
+  std::string line;
+  int lineNo = 0;
+  while (std::getline(in, line)) {
+    lineNo++;
+    line = trim(line);
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    size_t colon = line.find(':');
+    std::string hex = colon == std::string::npos ? "" : trim(line.substr(colon + 1));
+    if (colon == 0 || hex.empty() || hex.size() % 2 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+      error = "PSK file " + path + " line " + std::to_string(lineNo) + ": expected identity:hexkey";
+      return false;
+    }
+    std::string key;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+      key.push_back((char) strtol(hex.substr(i, 2).c_str(), nullptr, 16));
+    }
+    keys[trim(line.substr(0, colon))] = key;
+  }
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (auto &k : keys) {
+    m_psk[k.first] = k.second;
+  }
+  return true;
+}
+
+bool
+AuthManager::pskKey(const std::string &identity, std::string &key) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  auto it = m_psk.find(identity);
+  if (it == m_psk.end()) {
+    return false;
+  }
+  key = it->second;
+  return true;
+}
+
+size_t
+AuthManager::pskCount(void) const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_psk.size();
+}
+
+void
+AuthManager::replaceWith(AuthManager &other)
+{
+  if (&other == this) {
+    return;
+  }
+  std::lock(m_mutex, other.m_mutex);
+  std::lock_guard<std::mutex> a(m_mutex, std::adopt_lock);
+  std::lock_guard<std::mutex> b(other.m_mutex, std::adopt_lock);
+  m_users           = std::move(other.m_users);
+  m_acl             = std::move(other.m_acl);
+  m_psk             = std::move(other.m_psk);
+  m_allowAnonymous  = other.m_allowAnonymous;
+  m_anonymousRights = other.m_anonymousRights;
+  m_verified.clear();
+}
+
 bool
 AuthManager::aclCheck(const BrokerUserPtr &user,
                       const std::string &username,
@@ -760,12 +968,29 @@ AuthManager::aclCheck(const BrokerUserPtr &user,
     return !clientId.empty() && topic == "$SYS/broker/connection/" + clientId + "/state";
   }
 
-  std::lock_guard<std::mutex> lock(m_mutex);
-  if (m_acl.empty()) {
-    return true;
-  }
   // The daemon's own user is not limited by ACLs
   if (user && user->loopbackOnly) {
+    return true;
+  }
+
+  // Extensions (plugins, dynamic security) first
+  for (auto const &e : extensions()) {
+    ExtDecision d = e->aclCheck(user.get(), username, clientId, topic, access);
+    if (d == EXT_ALLOW) {
+      return true;
+    }
+    if (d == EXT_DENY) {
+      return false;
+    }
+  }
+
+  // Only extensions limit unsubscribing
+  if (access & ACL_UNSUBSCRIBE) {
+    return true;
+  }
+
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_acl.empty()) {
     return true;
   }
 

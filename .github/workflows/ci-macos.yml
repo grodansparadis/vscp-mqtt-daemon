@@ -27,8 +27,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install cjson expat libsodium mosquitto openssl pandoc pkgconf
-          echo "BREW_PREFIXES=$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson);$(brew --prefix libsodium)" >> "$GITHUB_ENV"
+          brew install cjson expat googletest libsodium mosquitto openssl pandoc pkgconf
+          echo "BREW_PREFIXES=$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson);$(brew --prefix libsodium);$(brew --prefix googletest)" >> "$GITHUB_ENV"
 
       - name: Configure
         shell: bash
@@ -36,10 +36,14 @@ jobs:
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_PREFIX_PATH=${BREW_PREFIXES}
+          -DMQTTVSCPD_BUILD_TESTS=ON
           -DVSCPD_PACKAGE_GENERATORS=TGZ\;ZIP
 
       - name: Build
         run: cmake --build build --config Release --parallel
+
+      - name: Test (internal MQTT broker)
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 600
 
       - name: Package
         run: cpack --config build/CPackConfig.cmake -C Release

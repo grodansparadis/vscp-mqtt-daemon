@@ -11,7 +11,8 @@ add_executable(broker-tests
     test_packet.cpp
     test_auth.cpp
     test_broker.cpp
-    test_server.cpp)
+    test_server.cpp
+    test_extensions.cpp)
 
 target_include_directories(broker-tests
     PRIVATE
@@ -23,6 +24,13 @@ target_link_libraries(broker-tests
         mqttvscpd_broker
         GTest::gtest
         GTest::gtest_main)
+
+# A plugin for the plugin tests
+add_library(test-broker-plugin MODULE test_plugin.c)
+target_include_directories(test-broker-plugin PRIVATE ${CMAKE_SOURCE_DIR}/src/broker)
+set_target_properties(test-broker-plugin PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+add_dependencies(broker-tests test-broker-plugin)
+target_compile_definitions(broker-tests PRIVATE TEST_PLUGIN_PATH="$<TARGET_FILE:test-broker-plugin>")
 
 include(GoogleTest)
 gtest_discover_tests(broker-tests DISCOVERY_TIMEOUT 60)
