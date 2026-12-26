@@ -142,8 +142,9 @@ target_link_libraries(mqttvscpd_broker
         ${MQTTVSCPD_MOSQUITTO_LIBRARY})
 if(WIN32)
     target_link_libraries(mqttvscpd_broker PUBLIC ws2_32)
+    # PRIVATE: the daemon's own Windows code uses the min/max macros
     target_compile_definitions(mqttvscpd_broker
-        PUBLIC
+        PRIVATE
             _CRT_SECURE_NO_WARNINGS
             _WINSOCK_DEPRECATED_NO_WARNINGS
             WIN32_LEAN_AND_MEAN

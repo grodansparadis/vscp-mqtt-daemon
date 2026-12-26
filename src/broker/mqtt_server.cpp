@@ -814,7 +814,7 @@ MqttServer::handleRead(Conn *c)
     X509 *cert = SSL_get_peer_certificate(c->ssl);
 #endif
     if (cert) {
-      X509_NAME *subject = X509_get_subject_name(cert);
+      const X509_NAME *subject = X509_get_subject_name(cert);
       if (c->listener->cfg.tls.identityField == "subject") {
         BIO *bio = BIO_new(BIO_s_mem());
         X509_NAME_print_ex(bio, subject, 0, XN_FLAG_RFC2253);

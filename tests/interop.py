@@ -127,8 +127,15 @@ class Daemon:
 
     def start(self, port):
         self.out = open(os.path.join(self.dir, "out.log"), "a")
-        self.proc = subprocess.Popen([DAEMON, "-s", "-c", self.cfgfile], stdout=self.out, stderr=subprocess.STDOUT)
-        return wait_port(port)
+        self.proc = subprocess.Popen([DAEMON, "-s", "-r", self.dir + "/", "-c", self.cfgfile], stdout=self.out, stderr=subprocess.STDOUT)
+        if wait_port(port):
+            return True
+        # Tell why: the end of the daemon's output
+        self.out.flush()
+        print("daemon %s did not open port %d (exit code %s). Its output:" % (self.name, port, self.proc.poll()))
+        with open(os.path.join(self.dir, "out.log"), errors="replace") as f:
+            print("".join(f.readlines()[-40:]))
+        return False
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
