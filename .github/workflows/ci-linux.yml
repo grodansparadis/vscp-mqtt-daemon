@@ -41,10 +41,14 @@ jobs:
             libcurl4-openssl-dev \
             libexpat1-dev \
             libmosquitto-dev \
+            libgtest-dev \
+            libsodium-dev \
             libsqlite3-dev \
             libssl-dev \
             libsystemd-dev \
             mosquitto \
+            mosquitto-clients \
+            openssl \
             pandoc \
             pkg-config \
             rpm
@@ -54,10 +58,14 @@ jobs:
         run: >-
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
+          -DMQTTVSCPD_BUILD_TESTS=ON
           -DVSCPD_PACKAGE_GENERATORS=TGZ\;DEB\;RPM\;ZIP
 
       - name: Build
         run: cmake --build build --config Release --parallel
+
+      - name: Test (internal MQTT broker)
+        run: ctest --test-dir build --output-on-failure --timeout 600
 
       - name: Package
         run: cpack --config build/CPackConfig.cmake -C Release
@@ -143,6 +151,7 @@ jobs:
               libcurl4-openssl-dev \
               libexpat1-dev \
               libmosquitto-dev \
+              libsodium-dev \
               libsqlite3-dev \
               libssl-dev \
               libsystemd-dev \

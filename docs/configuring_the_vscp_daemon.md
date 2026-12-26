@@ -428,6 +428,8 @@ If you want to bind to a specific interface on your machine enter it's address h
 ### host :id=config-mqtt-host
 This is the tcp/ip address for the MQTT broker. Default is _127.0.0.1_, the local host.
 
+When the [internal MQTT broker](internal_mqtt_broker.md) is enabled (`"broker": { "enable": true }`), set `host` to `"internal"`, leave it empty or leave it out to use the internal broker. The daemon then connects on its own loopback listener as its own user, so `port`, `tls` and (unless you give one) `user` and `password` are not needed. Drivers do the same in their own `mqtt` object.
+
 ### port :id=config-mqtt-port
 This is the tcp/ip port for the MQTT broker. Default is 1883.
 

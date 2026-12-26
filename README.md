@@ -8,7 +8,7 @@
 
 There are currently two daemons (servers) for the VSCP protocol. The VSCP MQTT daemon (**vscp-mqtt-daemon**) and the [VSCP tcp/ip daemon (vscp-tcpip-daemon)](https://github.com/grodansparadis/vscp-tcpip-daemon). They manily differ in the way they expose VSCP events.
 
-The **vscp-mqtt-daemon** is oriented around the MQTT protocol. It can be used to connect different VSCP transports semlessly to a MQTT server or to many MQTT servers and get data from a MQTT server. It support all level I and level II drivers. **It is NOT a MQTT broker**
+The **vscp-mqtt-daemon** is oriented around the MQTT protocol. It can be used to connect different VSCP transports semlessly to a MQTT server or to many MQTT servers and get data from a MQTT server. It support all level I and level II drivers. It can also be the MQTT broker: an optional [internal MQTT broker](docs/internal_mqtt_broker.md) (MQTT 3.1, 3.1.1 and 5, TLS, WebSockets, users, ACLs, bridges and persistence) lets the daemon, its drivers and other MQTT clients work without a separate broker such as Mosquitto
 
 The **vscp-tcpip-daemon** export the VSCP tcp/ip link protocol and can just as the __vscp-mqtt-daemon__ connect to different VSCP transport mechanism but instead of transfering data to a MQTT server it serves other devices through it's own server interface. It support all level I and level II drivers. As there is a MQTT driver ([vscpl2drv-mqtt](https://github.com/grodansparadis/vscpl2drv-mqtt)) it is also possible to connect to MQTT servers with this daemon.
 
@@ -54,6 +54,8 @@ The VSCP common sources and their third-party dependencies (nlohmann/json, Musta
 ### Linux
 
 ```sh
+sudo apt install build-essential cmake pkg-config libmosquitto-dev libsodium-dev libssl-dev \
+                 libsqlite3-dev libsystemd-dev libexpat1-dev libcurl4-openssl-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release|debug
 cmake --build build --parallel
 ```
@@ -63,8 +65,8 @@ cmake --build build --parallel
 Install the required dependencies with Homebrew first.
 
 ```sh
-brew install openssl expat mosquitto curl cjson
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson)"
+brew install openssl expat mosquitto curl cjson libsodium pkgconf
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson);$(brew --prefix libsodium)"
 cmake --build build --parallel
 ```
 

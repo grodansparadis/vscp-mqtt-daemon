@@ -1,0 +1,1777 @@
+// mqtt_broker.cpp
+//
+// The MQTT broker core of the VSCP MQTT daemon.
+//
+// This file is part of the VSCP (https://www.vscp.org)
+//
+// The MIT License (MIT)
+//
+// Copyright © 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+
+#include "mqtt_broker.h"
+
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <random>
+
+namespace vscpbroker {
+
+namespace {
+
+const uint32_t SESSION_NEVER_EXPIRES = 0xFFFFFFFF;
+const uint32_t PROTOCOL_MAX_PACKET   = 268435460; // 1 + 4 + 268435455
+
+std::string
+b64encode(const std::string &in)
+{
+  static const char *chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  uint32_t val = 0;
+  int bits     = -6;
+  for (unsigned char c : in) {
+    val = (val << 8) + c;
+    bits += 8;
+    while (bits >= 0) {
+      out.push_back(chars[(val >> bits) & 0x3F]);
+      bits -= 6;
+    }
+  }
+  if (bits > -6) {
+    out.push_back(chars[((val << 8) >> (bits + 8)) & 0x3F]);
+  }
+  while (out.size() % 4) {
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::string
+b64decode(const std::string &in)
+{
+  static const std::string chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  uint32_t val = 0;
+  int bits     = -8;
+  for (char c : in) {
+    size_t pos = chars.find(c);
+    if (pos == std::string::npos) {
+      continue;
+    }
+    val = (val << 6) + (uint32_t) pos;
+    bits += 6;
+    if (bits >= 0) {
+      out.push_back((char) ((val >> bits) & 0xFF));
+      bits -= 8;
+    }
+  }
+  return out;
+}
+
+std::string
+randomHex(size_t n)
+{
+  static std::mt19937_64 rng(std::random_device{}());
+  static const char *hex = "0123456789abcdef";
+  std::string s;
+  for (size_t i = 0; i < n; i++) {
+    s.push_back(hex[rng() & 0x0F]);
+  }
+  return s;
+}
+
+nlohmann::json
+messageToJson(const Message &m)
+{
+  nlohmann::json j;
+  j["topic"]   = m.topic;
+  j["payload"] = b64encode(m.payload);
+  j["qos"]     = m.qos;
+  j["retain"]  = m.retain;
+  if (m.payloadFormat) {
+    j["payload-format"] = *m.payloadFormat;
+  }
+  if (m.contentType) {
+    j["content-type"] = *m.contentType;
+  }
+  if (m.responseTopic) {
+    j["response-topic"] = *m.responseTopic;
+  }
+  if (m.correlationData) {
+    j["correlation-data"] = b64encode(*m.correlationData);
+  }
+  if (!m.userProperties.empty()) {
+    nlohmann::json up = nlohmann::json::array();
+    for (auto const &p : m.userProperties) {
+      up.push_back({ p.first, p.second });
+    }
+    j["user-properties"] = up;
+  }
+  if (m.expiresAt) {
+    j["expires-at"] = m.expiresAt;
+  }
+  if (!m.originClientId.empty()) {
+    j["origin"] = m.originClientId;
+  }
+  return j;
+}
+
+MessagePtr
+messageFromJson(const nlohmann::json &j)
+{
+  auto m     = std::make_shared<Message>();
+  m->topic   = j.value("topic", "");
+  m->payload = b64decode(j.value("payload", ""));
+  m->qos     = j.value("qos", 0);
+  m->retain  = j.value("retain", false);
+  if (j.contains("payload-format")) {
+    m->payloadFormat = j["payload-format"].get<uint8_t>();
+  }
+  if (j.contains("content-type")) {
+    m->contentType = j["content-type"].get<std::string>();
+  }
+  if (j.contains("response-topic")) {
+    m->responseTopic = j["response-topic"].get<std::string>();
+  }
+  if (j.contains("correlation-data")) {
+    m->correlationData = b64decode(j["correlation-data"].get<std::string>());
+  }
+  if (j.contains("user-properties")) {
+    for (auto const &p : j["user-properties"]) {
+      if (p.is_array() && p.size() == 2) {
+        m->userProperties.emplace_back(p[0].get<std::string>(), p[1].get<std::string>());
+      }
+    }
+  }
+  m->expiresAt      = j.value("expires-at", (int64_t) 0);
+  m->originClientId = j.value("origin", "");
+  return m;
+}
+
+} // namespace
+
+///////////////////////////////////////////////////////////////////////////////
+// Construction
+//
+
+Broker::Broker(const BrokerSettings &settings, AuthManager &auth) : m_settings(settings), m_auth(auth)
+{
+  nowMs = []() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+  };
+  nowWall = []() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+  };
+  m_startWall = nowWall();
+}
+
+Broker::~Broker()
+{
+  for (auto c : m_connections) {
+    delete c;
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Connections
+//
+
+Broker::Connection *
+Broker::connectionOpened(ClientLink *link, ListenerSettings *listener)
+{
+  Connection *c = new Connection;
+  c->link       = link;
+  c->listener   = listener;
+  c->decoder.setMaxPacketSize(m_settings.maxPacketSize ? m_settings.maxPacketSize : PROTOCOL_MAX_PACKET);
+  c->openedAt     = nowMs();
+  c->lastReceived = c->openedAt;
+  m_connections.insert(c);
+  m_stats.connectionsTotal++;
+  if (listener) {
+    listener->connections++;
+    if (listener->maxConnections >= 0 && listener->connections > listener->maxConnections) {
+      spdlog::info("MQTT broker: listener {} is full, connection from {} refused",
+                   listener->name,
+                   link->remoteAddress());
+      c->closing = true;
+      link->close();
+    }
+  }
+  return c;
+}
+
+void
+Broker::dataReceived(Connection *c, const char *data, size_t len)
+{
+  if (c->closing) {
+    return;
+  }
+  m_stats.bytesReceived += len;
+  c->decoder.append(data, len);
+  for (;;) {
+    RawPacket raw;
+    FrameDecoder::Result r = c->decoder.next(raw);
+    if (r == FrameDecoder::NEED_MORE) {
+      break;
+    }
+    if (r == FrameDecoder::MALFORMED) {
+      protocolClose(c, RC_MALFORMED_PACKET, "Malformed packet");
+      break;
+    }
+    if (r == FrameDecoder::TOO_LARGE) {
+      protocolClose(c, RC_PACKET_TOO_LARGE, "Packet too large");
+      break;
+    }
+    m_stats.messagesReceived++;
+    c->lastReceived = nowMs();
+    handlePacket(c, raw);
+    if (c->closing) {
+      break;
+    }
+  }
+}
+
+void
+Broker::connectionClosed(Connection *c)
+{
+  if (!m_connections.count(c)) {
+    return;
+  }
+  if (c->session) {
+    // Closed without DISCONNECT (or after a protocol error): the will is published
+    endConnection(c, true);
+  }
+  if (c->listener) {
+    c->listener->connections--;
+  }
+  m_connections.erase(c);
+  delete c;
+}
+
+void
+Broker::write(Connection *c, const std::string &bytes)
+{
+  if (!c || !c->link) {
+    return;
+  }
+  m_stats.messagesSent++;
+  m_stats.bytesSent += bytes.size();
+  c->link->send(bytes);
+}
+
+void
+Broker::protocolClose(Connection *c, uint8_t reason, const std::string &text)
+{
+  if (c->closing) {
+    return;
+  }
+  spdlog::debug("MQTT broker: closing {} ({}): {}", c->clientId, c->link->remoteAddress(), text);
+  if (c->connected && c->version == MQTT_V5) {
+    Properties props;
+    if (c->requestProblemInfo && !text.empty()) {
+      props.reasonString = text;
+    }
+    write(c, encodeDisconnect(MQTT_V5, reason, props));
+  }
+  c->closing = true;
+  c->link->close();
+}
+
+void
+Broker::sendConnackError(Connection *c, uint8_t version, uint8_t reason, const std::string &text)
+{
+  spdlog::info("MQTT broker: connection from {} refused: {}", c->link->remoteAddress(), text);
+  Properties props;
+  if (version == MQTT_V5 && !text.empty()) {
+    props.reasonString = text;
+  }
+  write(c, encodeConnack(version, false, reason, props));
+  c->closing = true;
+  c->link->close();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// handlePacket
+//
+
+void
+Broker::handlePacket(Connection *c, const RawPacket &raw)
+{
+  if (!c->connected) {
+    if (raw.type != CONNECT) {
+      protocolClose(c, RC_PROTOCOL_ERROR, "First packet is not CONNECT");
+      return;
+    }
+    handleConnect(c, raw);
+    return;
+  }
+  switch (raw.type) {
+    case CONNECT:
+      protocolClose(c, RC_PROTOCOL_ERROR, "Second CONNECT");
+      break;
+    case PUBLISH:
+      handlePublish(c, raw);
+      break;
+    case PUBACK:
+    case PUBREC:
+    case PUBREL:
+    case PUBCOMP:
+      handleAck(c, raw);
+      break;
+    case SUBSCRIBE:
+      handleSubscribe(c, raw);
+      break;
+    case UNSUBSCRIBE:
+      handleUnsubscribe(c, raw);
+      break;
+    case PINGREQ:
+      if (raw.flags != 0 || !raw.body.empty()) {
+        protocolClose(c, RC_MALFORMED_PACKET, "Bad PINGREQ");
+        break;
+      }
+      write(c, encodePingresp());
+      break;
+    case DISCONNECT:
+      handleDisconnect(c, raw);
+      break;
+    case AUTH:
+      if (c->version != MQTT_V5) {
+        protocolClose(c, RC_PROTOCOL_ERROR, "AUTH in MQTT 3");
+      }
+      else {
+        // Enhanced authentication is not offered, so AUTH is never expected
+        protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+      }
+      break;
+    default:
+      protocolClose(c, RC_PROTOCOL_ERROR, "Packet type not allowed from a client");
+      break;
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// CONNECT
+//
+
+void
+Broker::handleConnect(Connection *c, const RawPacket &raw)
+{
+  ConnectPacket pkt;
+  DecodeError err;
+  if (!decodeConnect(raw, pkt, err)) {
+    if (err.reason == RC_UNSUPPORTED_PROTOCOL_VERSION) {
+      sendConnackError(c, pkt.version == MQTT_V5 ? MQTT_V5 : MQTT_V311, err.reason, err.text);
+    }
+    else if (pkt.version == MQTT_V5 && err.reason == RC_CLIENT_ID_NOT_VALID) {
+      sendConnackError(c, MQTT_V5, err.reason, err.text);
+    }
+    else if (pkt.version == MQTT_V5) {
+      sendConnackError(c, MQTT_V5, err.reason, err.text);
+    }
+    else {
+      spdlog::info("MQTT broker: bad CONNECT from {}: {}", c->link->remoteAddress(), err.text);
+      c->closing = true;
+      c->link->close();
+    }
+    return;
+  }
+  c->version = pkt.version;
+  uint8_t v  = pkt.version;
+
+  if (pkt.props.authMethod) {
+    sendConnackError(c, v, RC_BAD_AUTHENTICATION_METHOD, "Enhanced authentication is not supported");
+    return;
+  }
+
+  // Connection limit
+  if (m_settings.maxConnections >= 0 && (int) m_stats.clientsConnected >= m_settings.maxConnections) {
+    sendConnackError(c, v, v == MQTT_V5 ? RC_SERVER_BUSY : RC_SERVER_UNAVAILABLE, "Too many connections");
+    return;
+  }
+
+  // Authentication
+  std::string certUser;
+  if (c->listener && c->listener->useIdentityAsUsername) {
+    certUser = c->link->certificateIdentity();
+    if (certUser.empty()) {
+      sendConnackError(c, v, RC_NOT_AUTHORIZED, "No client certificate");
+      return;
+    }
+  }
+  AuthResult auth = m_auth.authenticate(pkt.username, pkt.password, c->link->remoteAddress(), certUser);
+  if (!auth.ok) {
+    m_stats.authFailures++;
+    sendConnackError(c, v, auth.reason, auth.text);
+    return;
+  }
+  c->user     = auth.user;
+  c->username = certUser.empty() ? pkt.username.value_or("") : certUser;
+
+  // Client identifier
+  bool assigned = false;
+  if (c->listener && c->listener->useUsernameAsClientId && !c->username.empty()) {
+    pkt.clientId = c->username;
+  }
+  if (pkt.clientId.empty()) {
+    if (v == MQTT_V31 || !m_settings.allowZeroLengthClientId || (v == MQTT_V311 && !pkt.cleanStart)) {
+      sendConnackError(c, v, RC_CLIENT_ID_NOT_VALID, "Empty client identifier");
+      return;
+    }
+    pkt.clientId = m_settings.autoIdPrefix + randomHex(16);
+    assigned     = true;
+  }
+
+  // Will
+  if (pkt.will) {
+    if (!isValidTopicName(pkt.will->topic)) {
+      sendConnackError(c, v, RC_TOPIC_NAME_INVALID, "Invalid will topic");
+      return;
+    }
+    if (pkt.will->qos > m_settings.maxQos) {
+      sendConnackError(c, v, RC_QOS_NOT_SUPPORTED, "Will QoS not supported");
+      return;
+    }
+    if (pkt.will->retain && !m_settings.retainAvailable) {
+      sendConnackError(c, v, RC_RETAIN_NOT_SUPPORTED, "Retain not supported");
+      return;
+    }
+    if (pkt.will->props.payloadFormat && *pkt.will->props.payloadFormat == 1 &&
+        !isValidUtf8(pkt.will->payload)) {
+      sendConnackError(c, v, RC_PAYLOAD_FORMAT_INVALID, "Will payload is not UTF-8");
+      return;
+    }
+  }
+
+  // Session expiry
+  uint32_t expiry = 0;
+  if (v == MQTT_V5) {
+    expiry = pkt.props.sessionExpiry.value_or(0);
+  }
+  else if (!pkt.cleanStart) {
+    expiry = m_settings.persistentClientExpiration ? m_settings.persistentClientExpiration : SESSION_NEVER_EXPIRES;
+  }
+
+  // An existing connection with the same client identifier is taken over
+  bool sessionPresent = false;
+  auto it             = m_sessions.find(pkt.clientId);
+  if (it != m_sessions.end()) {
+    Session *old = it->second.get();
+    if (old->conn) {
+      Connection *oc = old->conn;
+      spdlog::debug("MQTT broker: client {} taken over", pkt.clientId);
+      if (oc->version == MQTT_V5) {
+        write(oc, encodeDisconnect(MQTT_V5, RC_SESSION_TAKEN_OVER, Properties()));
+      }
+      // The old connection's will: published now unless it has a delay and the session goes on
+      bool resume = !pkt.cleanStart;
+      if (oc->will && !(resume && oc->will->props.willDelay.value_or(0) > 0)) {
+        publishWill(old, oc);
+      }
+      oc->will.reset();
+      endConnection(oc, false);
+      oc->closing = true;
+      oc->link->close();
+    }
+  }
+  // Ending the old connection may have removed a session without expiry
+  it = m_sessions.find(pkt.clientId);
+  if (it != m_sessions.end()) {
+    Session *old = it->second.get();
+    if (pkt.cleanStart) {
+      if (old->pendingWill) {
+        Message w        = *old->pendingWill;
+        old->pendingWill.reset();
+        publish(w);
+      }
+      removeSession(pkt.clientId);
+    }
+    else {
+      sessionPresent = true;
+      old->pendingWill.reset(); // A new connection before the will delay ran out
+    }
+  }
+
+  Session *s = nullptr;
+  it         = m_sessions.find(pkt.clientId);
+  if (it == m_sessions.end()) {
+    auto ns       = std::make_unique<Session>();
+    ns->clientId  = pkt.clientId;
+    s             = ns.get();
+    m_sessions[pkt.clientId] = std::move(ns);
+  }
+  else {
+    s = it->second.get();
+  }
+  s->version        = v;
+  s->username       = c->username;
+  s->user           = c->user;
+  s->mountPoint     = c->listener ? c->listener->mountPoint : "";
+  s->expiryInterval = expiry;
+  s->conn           = c;
+
+  c->clientId        = pkt.clientId;
+  c->session         = s;
+  c->connected       = true;
+  c->keepAlive       = pkt.keepAlive;
+  c->sessionExpiry   = expiry;
+  c->will            = pkt.will;
+  c->clientReceiveMax = pkt.props.receiveMaximum.value_or(65535);
+  c->clientMaxPacket  = pkt.props.maximumPacketSize.value_or(0);
+  c->clientTopicAliasMax = pkt.props.topicAliasMaximum.value_or(0);
+  c->requestProblemInfo  = pkt.props.requestProblemInfo.value_or(1) != 0;
+
+  m_stats.clientsConnected++;
+  m_stats.clientsMaximum = std::max(m_stats.clientsMaximum, m_stats.clientsConnected);
+
+  // CONNACK
+  Properties props;
+  if (v == MQTT_V5) {
+    if (assigned) {
+      props.assignedClientId = pkt.clientId;
+    }
+    if (m_settings.maxKeepalive && (pkt.keepAlive == 0 || pkt.keepAlive > m_settings.maxKeepalive) &&
+        m_settings.maxKeepalive < 65535) {
+      props.serverKeepAlive = m_settings.maxKeepalive;
+      c->keepAlive          = m_settings.maxKeepalive;
+    }
+    if (m_settings.maxInflightMessages && m_settings.maxInflightMessages < 65535) {
+      props.receiveMaximum = m_settings.maxInflightMessages;
+    }
+    if (m_settings.maxQos < 2) {
+      props.maximumQos = m_settings.maxQos;
+    }
+    if (!m_settings.retainAvailable) {
+      props.retainAvailable = 0;
+    }
+    if (m_settings.maxPacketSize) {
+      props.maximumPacketSize = m_settings.maxPacketSize;
+    }
+    if (m_settings.maxTopicAlias) {
+      props.topicAliasMaximum = m_settings.maxTopicAlias;
+    }
+    if (!m_settings.wildcardSubscriptionAvailable) {
+      props.wildcardSubAvailable = 0;
+    }
+    if (!m_settings.subscriptionIdentifiersAvailable) {
+      props.subIdAvailable = 0;
+    }
+    if (!m_settings.sharedSubscriptionsAvailable) {
+      props.sharedSubAvailable = 0;
+    }
+  }
+  write(c, encodeConnack(v, sessionPresent, RC_SUCCESS, props));
+  spdlog::debug("MQTT broker: client {} connected from {} (MQTT {}, user '{}')",
+                pkt.clientId,
+                c->link->remoteAddress(),
+                v == MQTT_V5 ? "5" : (v == MQTT_V311 ? "3.1.1" : "3.1"),
+                c->username);
+
+  // A resumed session: resend what was not acknowledged, then the queue
+  if (sessionPresent) {
+    for (auto &f : s->inflight) {
+      if (f.second.state == Inflight::WAIT_PUBCOMP) {
+        AckPacket rel;
+        rel.type     = PUBREL;
+        rel.packetId = f.first;
+        write(c, encodeAck(v, rel));
+      }
+      else {
+        sendPublish(s, f.second.msg, f.second.qos, f.second.retain, f.second.subIds, f.first, true);
+      }
+    }
+  }
+  pumpQueue(s);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// PUBLISH
+//
+
+void
+Broker::handlePublish(Connection *c, const RawPacket &raw)
+{
+  PublishPacket pkt;
+  DecodeError err;
+  if (!decodePublish(raw, c->version, pkt, err)) {
+    protocolClose(c, err.reason, err.text);
+    return;
+  }
+  uint8_t v = c->version;
+
+  // Topic alias
+  if (v == MQTT_V5 && pkt.props.topicAlias) {
+    uint16_t alias = *pkt.props.topicAlias;
+    if (alias == 0 || alias > m_settings.maxTopicAlias) {
+      protocolClose(c, RC_TOPIC_ALIAS_INVALID, "Topic alias out of range");
+      return;
+    }
+    if (!pkt.topic.empty()) {
+      c->inAliases[alias] = pkt.topic;
+    }
+    else {
+      auto it = c->inAliases.find(alias);
+      if (it == c->inAliases.end()) {
+        protocolClose(c, RC_PROTOCOL_ERROR, "Unknown topic alias");
+        return;
+      }
+      pkt.topic = it->second;
+    }
+  }
+  if (!isValidTopicName(pkt.topic)) {
+    protocolClose(c, v == MQTT_V5 ? RC_TOPIC_NAME_INVALID : RC_MALFORMED_PACKET, "Invalid topic name");
+    return;
+  }
+  if (pkt.qos > m_settings.maxQos) {
+    protocolClose(c, RC_QOS_NOT_SUPPORTED, "QoS not supported");
+    return;
+  }
+  if (pkt.retain && !m_settings.retainAvailable) {
+    protocolClose(c, RC_RETAIN_NOT_SUPPORTED, "Retain not supported");
+    return;
+  }
+  if (pkt.qos == 2 && !c->session->awaitingRel.count(pkt.packetId) && m_settings.maxInflightMessages &&
+      c->session->awaitingRel.size() >= m_settings.maxInflightMessages) {
+    protocolClose(c, RC_RECEIVE_MAXIMUM_EXCEEDED, "Receive maximum exceeded");
+    return;
+  }
+  m_stats.publishReceived++;
+
+  auto ack = [&](uint8_t reason) {
+    if (pkt.qos == 0) {
+      return;
+    }
+    AckPacket a;
+    a.type     = (pkt.qos == 1) ? PUBACK : PUBREC;
+    a.packetId = pkt.packetId;
+    a.reason   = (v == MQTT_V5) ? reason : (uint8_t) RC_SUCCESS;
+    write(c, encodeAck(v, a));
+  };
+
+  // A QoS 2 message already received (the PUBREC was lost): acknowledge only
+  if (pkt.qos == 2 && c->session->awaitingRel.count(pkt.packetId)) {
+    ack(RC_SUCCESS);
+    return;
+  }
+
+  if (m_settings.messageSizeLimit && pkt.payload.size() > m_settings.messageSizeLimit) {
+    m_stats.publishDropped++;
+    ack(RC_PACKET_TOO_LARGE);
+    return;
+  }
+  if (pkt.props.payloadFormat && *pkt.props.payloadFormat == 1 && !isValidUtf8(pkt.payload)) {
+    ack(RC_PAYLOAD_FORMAT_INVALID);
+    return;
+  }
+
+  std::string topic = c->session->mountPoint + pkt.topic;
+  if (!m_auth.aclCheck(c->user, c->username, c->clientId, topic, ACL_WRITE) ||
+      (m_settings.checkVscpRights &&
+       !AuthManager::vscpPublishAllowed(c->user.get(), m_auth.anonymousRights(), pkt.payload))) {
+    spdlog::debug("MQTT broker: {} may not publish to {}", c->clientId, topic);
+    m_stats.publishDropped++;
+    ack(RC_NOT_AUTHORIZED);
+    return;
+  }
+
+  auto m             = std::make_shared<Message>();
+  m->topic           = topic;
+  m->payload         = std::move(pkt.payload);
+  m->qos             = pkt.qos;
+  m->retain          = pkt.retain;
+  m->payloadFormat   = pkt.props.payloadFormat;
+  m->contentType     = pkt.props.contentType;
+  m->responseTopic   = pkt.props.responseTopic;
+  m->correlationData = pkt.props.correlationData;
+  m->userProperties  = pkt.props.userProperties;
+  if (pkt.props.messageExpiry) {
+    m->expiresAt = nowWall() + *pkt.props.messageExpiry;
+  }
+  m->originClientId = c->clientId;
+
+  if (m->retain) {
+    storeRetained(m);
+  }
+  if (pkt.qos == 2) {
+    c->session->awaitingRel.insert(pkt.packetId);
+  }
+  size_t receivers = route(m);
+  ack(receivers ? RC_SUCCESS : RC_NO_MATCHING_SUBSCRIBERS);
+}
+
+void
+Broker::publish(const Message &msg)
+{
+  auto m = std::make_shared<Message>(msg);
+  if (m->retain) {
+    storeRetained(m);
+  }
+  route(m);
+}
+
+void
+Broker::storeRetained(const MessagePtr &msg)
+{
+  if (msg->payload.empty()) {
+    m_retained.erase(msg->topic);
+    return;
+  }
+  if (m_settings.maxRetainedMessages && !m_retained.count(msg->topic) &&
+      m_retained.size() >= m_settings.maxRetainedMessages) {
+    spdlog::warn("MQTT broker: retained message limit reached, {} not retained", msg->topic);
+    return;
+  }
+  m_retained[msg->topic] = msg;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Routing
+//
+
+size_t
+Broker::route(const MessagePtr &msg)
+{
+  if (m_routeHook) {
+    m_routeHook(msg);
+  }
+
+  std::vector<SubscriptionTree::Key> keys;
+  m_tree.match(msg->topic, keys);
+  if (keys.empty()) {
+    return 0;
+  }
+
+  struct Agg {
+    uint8_t qos  = 0;
+    bool rap     = false;
+    std::vector<uint32_t> ids;
+  };
+  std::map<Session *, Agg> aggs;
+  std::map<std::string, std::vector<std::pair<Session *, const Subscription *>>> shared;
+
+  for (auto const &k : keys) {
+    auto sit = m_sessions.find(k.clientId);
+    if (sit == m_sessions.end()) {
+      continue;
+    }
+    Session *s = sit->second.get();
+    auto sub   = s->subs.find(k.fullFilter);
+    if (sub == s->subs.end()) {
+      continue;
+    }
+    const Subscription &sb = sub->second;
+    if (!sb.shareGroup.empty()) {
+      shared[sb.shareGroup + '\n' + sb.filter].emplace_back(s, &sb);
+      continue;
+    }
+    if (sb.noLocal && msg->originClientId == s->clientId) {
+      continue;
+    }
+    Agg &a = aggs[s];
+    a.qos  = std::max(a.qos, sb.qos);
+    a.rap  = a.rap || sb.retainAsPublished;
+    if (sb.subscriptionId) {
+      a.ids.push_back(sb.subscriptionId);
+    }
+  }
+
+  for (auto const &a : aggs) {
+    uint8_t qos = m_settings.upgradeOutgoingQos ? a.second.qos : std::min(msg->qos, a.second.qos);
+    bool retain = msg->retain && a.first->version == MQTT_V5 && a.second.rap;
+    deliverTo(a.first, msg, qos, retain, a.second.ids);
+  }
+
+  // One member of each shared group gets the message, connected members first
+  for (auto &g : shared) {
+    auto &members = g.second;
+    std::vector<size_t> online;
+    for (size_t i = 0; i < members.size(); i++) {
+      if (members[i].first->conn) {
+        online.push_back(i);
+      }
+    }
+    size_t &cursor = m_shareCursor[g.first];
+    size_t pick;
+    if (!online.empty()) {
+      pick = online[cursor % online.size()];
+    }
+    else {
+      pick = cursor % members.size();
+    }
+    cursor++;
+    Session *s                = members[pick].first;
+    const Subscription *sb    = members[pick].second;
+    uint8_t qos               = m_settings.upgradeOutgoingQos ? sb->qos : std::min(msg->qos, sb->qos);
+    std::vector<uint32_t> ids;
+    if (sb->subscriptionId) {
+      ids.push_back(sb->subscriptionId);
+    }
+    deliverTo(s, msg, qos, msg->retain && sb->retainAsPublished && s->version == MQTT_V5, ids);
+  }
+  return aggs.size() + shared.size();
+}
+
+bool
+Broker::readAllowed(Session *s, const std::string &topic, const std::string &payload)
+{
+  if (!m_auth.aclCheck(s->user, s->username, s->clientId, topic, ACL_READ)) {
+    return false;
+  }
+  if (m_settings.checkVscpRights &&
+      !AuthManager::vscpDeliveryAllowed(s->user.get(), m_auth.anonymousRights(), payload)) {
+    return false;
+  }
+  return true;
+}
+
+std::string
+Broker::clientTopic(const Session *s, const std::string &topic) const
+{
+  if (s->mountPoint.empty()) {
+    return topic;
+  }
+  return topic.substr(s->mountPoint.size());
+}
+
+void
+Broker::deliverTo(Session *s, const MessagePtr &msg, uint8_t qos, bool retain, const std::vector<uint32_t> &subIds)
+{
+  if (!s->mountPoint.empty() && msg->topic.compare(0, s->mountPoint.size(), s->mountPoint) != 0) {
+    return;
+  }
+  if (msg->expiresAt && msg->expiresAt <= nowWall()) {
+    return;
+  }
+  if (!readAllowed(s, msg->topic, msg->payload)) {
+    return;
+  }
+  if (qos > m_settings.maxQos) {
+    qos = m_settings.maxQos;
+  }
+
+  Connection *c = s->conn;
+  bool online   = c && c->connected && !c->closing;
+  if (online && s->queue.empty()) {
+    if (qos == 0) {
+      sendPublish(s, msg, 0, retain, subIds, 0, false);
+      return;
+    }
+    size_t limit = std::min<size_t>(c->clientReceiveMax,
+                                    m_settings.maxInflightMessages ? m_settings.maxInflightMessages : 65535);
+    if (s->inflight.size() < limit) {
+      uint16_t pid = allocPacketId(s);
+      Inflight f;
+      f.state  = (qos == 1) ? Inflight::WAIT_PUBACK : Inflight::WAIT_PUBREC;
+      f.msg    = msg;
+      f.qos    = qos;
+      f.retain = retain;
+      f.subIds = subIds;
+      s->inflight[pid] = f;
+      if (!sendPublish(s, msg, qos, retain, subIds, pid, false)) {
+        s->inflight.erase(pid);
+      }
+      return;
+    }
+  }
+  if (!online && qos == 0 && !m_settings.queueQos0Messages) {
+    return;
+  }
+  if ((m_settings.maxQueuedMessages && s->queue.size() >= m_settings.maxQueuedMessages) ||
+      (m_settings.maxQueuedBytes && s->queuedBytes + msg->payload.size() > m_settings.maxQueuedBytes)) {
+    m_stats.publishDropped++;
+    return;
+  }
+  Queued q;
+  q.msg    = msg;
+  q.qos    = qos;
+  q.retain = retain;
+  q.subIds = subIds;
+  s->queue.push_back(q);
+  s->queuedBytes += msg->payload.size();
+}
+
+bool
+Broker::sendPublish(Session *s,
+                    const MessagePtr &msg,
+                    uint8_t qos,
+                    bool retain,
+                    const std::vector<uint32_t> &subIds,
+                    uint16_t packetId,
+                    bool dup)
+{
+  Connection *c = s->conn;
+  if (!c || c->closing) {
+    return false;
+  }
+  PublishPacket p;
+  p.topic    = clientTopic(s, msg->topic);
+  p.qos      = qos;
+  p.retain   = retain;
+  p.dup      = dup;
+  p.packetId = packetId;
+  p.payload  = msg->payload;
+  if (c->version == MQTT_V5) {
+    p.props.payloadFormat   = msg->payloadFormat;
+    p.props.contentType     = msg->contentType;
+    p.props.responseTopic   = msg->responseTopic;
+    p.props.correlationData = msg->correlationData;
+    p.props.userProperties  = msg->userProperties;
+    p.props.subscriptionIds = subIds;
+    if (msg->expiresAt) {
+      int64_t left = msg->expiresAt - nowWall();
+      if (left <= 0) {
+        return false;
+      }
+      p.props.messageExpiry = (uint32_t) left;
+    }
+  }
+  if (c->clientMaxPacket && publishPacketSize(c->version, p) > c->clientMaxPacket) {
+    m_stats.publishDropped++;
+    return false; // Too large for the client: discarded as the specification says
+  }
+  // Topic alias towards the client
+  if (c->version == MQTT_V5 && c->clientTopicAliasMax && !dup) {
+    auto it = c->outAliases.find(p.topic);
+    if (it != c->outAliases.end()) {
+      p.props.topicAlias = it->second;
+      p.topic.clear();
+    }
+    else if (c->outAliases.size() < c->clientTopicAliasMax) {
+      uint16_t alias = (uint16_t) (c->outAliases.size() + 1);
+      c->outAliases[p.topic] = alias;
+      p.props.topicAlias     = alias;
+    }
+  }
+  write(c, encodePublish(c->version, p));
+  m_stats.publishSent++;
+  return true;
+}
+
+uint16_t
+Broker::allocPacketId(Session *s)
+{
+  for (int i = 0; i < 65536; i++) {
+    uint16_t id = s->nextPacketId++;
+    if (s->nextPacketId == 0) {
+      s->nextPacketId = 1;
+    }
+    if (id != 0 && !s->inflight.count(id)) {
+      return id;
+    }
+  }
+  return 0;
+}
+
+void
+Broker::pumpQueue(Session *s)
+{
+  Connection *c = s->conn;
+  if (!c || !c->connected || c->closing) {
+    return;
+  }
+  size_t limit =
+    std::min<size_t>(c->clientReceiveMax, m_settings.maxInflightMessages ? m_settings.maxInflightMessages : 65535);
+  while (!s->queue.empty()) {
+    Queued &q = s->queue.front();
+    if (q.qos > 0 && s->inflight.size() >= limit) {
+      break;
+    }
+    Queued item = q;
+    s->queue.pop_front();
+    s->queuedBytes -= std::min<uint64_t>(s->queuedBytes, item.msg->payload.size());
+    if (item.msg->expiresAt && item.msg->expiresAt <= nowWall()) {
+      continue;
+    }
+    if (item.qos == 0) {
+      sendPublish(s, item.msg, 0, item.retain, item.subIds, 0, false);
+      continue;
+    }
+    uint16_t pid = allocPacketId(s);
+    Inflight f;
+    f.state  = (item.qos == 1) ? Inflight::WAIT_PUBACK : Inflight::WAIT_PUBREC;
+    f.msg    = item.msg;
+    f.qos    = item.qos;
+    f.retain = item.retain;
+    f.subIds = item.subIds;
+    s->inflight[pid] = f;
+    if (!sendPublish(s, item.msg, item.qos, item.retain, item.subIds, pid, false)) {
+      s->inflight.erase(pid);
+    }
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Acknowledgements
+//
+
+void
+Broker::handleAck(Connection *c, const RawPacket &raw)
+{
+  AckPacket pkt;
+  DecodeError err;
+  if (!decodeAck(raw, c->version, pkt, err)) {
+    protocolClose(c, err.reason, err.text);
+    return;
+  }
+  Session *s = c->session;
+  uint8_t v  = c->version;
+  auto it    = s->inflight.find(pkt.packetId);
+
+  switch (pkt.type) {
+    case PUBACK:
+      if (it != s->inflight.end() && it->second.state == Inflight::WAIT_PUBACK) {
+        s->inflight.erase(it);
+        pumpQueue(s);
+      }
+      break;
+
+    case PUBREC: {
+      AckPacket rel;
+      rel.type     = PUBREL;
+      rel.packetId = pkt.packetId;
+      if (it == s->inflight.end()) {
+        rel.reason = RC_PACKET_ID_NOT_FOUND;
+        write(c, encodeAck(v, rel));
+        break;
+      }
+      if (v == MQTT_V5 && pkt.reason >= 0x80) {
+        s->inflight.erase(it); // The client refused it: done
+        pumpQueue(s);
+        break;
+      }
+      it->second.state = Inflight::WAIT_PUBCOMP;
+      write(c, encodeAck(v, rel));
+      break;
+    }
+
+    case PUBCOMP:
+      if (it != s->inflight.end() && it->second.state == Inflight::WAIT_PUBCOMP) {
+        s->inflight.erase(it);
+        pumpQueue(s);
+      }
+      break;
+
+    case PUBREL: {
+      AckPacket comp;
+      comp.type     = PUBCOMP;
+      comp.packetId = pkt.packetId;
+      if (!s->awaitingRel.erase(pkt.packetId)) {
+        comp.reason = RC_PACKET_ID_NOT_FOUND;
+      }
+      write(c, encodeAck(v, comp));
+      break;
+    }
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// SUBSCRIBE / UNSUBSCRIBE
+//
+
+void
+Broker::handleSubscribe(Connection *c, const RawPacket &raw)
+{
+  SubscribePacket pkt;
+  DecodeError err;
+  if (!decodeSubscribe(raw, c->version, pkt, err)) {
+    protocolClose(c, err.reason, err.text);
+    return;
+  }
+  uint8_t v  = c->version;
+  Session *s = c->session;
+
+  uint32_t subId = 0;
+  if (!pkt.props.subscriptionIds.empty()) {
+    if (!m_settings.subscriptionIdentifiersAvailable) {
+      protocolClose(c, RC_SUB_IDS_NOT_SUPPORTED, "Subscription identifiers are not supported");
+      return;
+    }
+    subId = pkt.props.subscriptionIds[0];
+  }
+
+  std::vector<uint8_t> codes;
+  std::vector<std::pair<Subscription, bool>> added; // Subscription, new
+  for (auto const &req : pkt.topics) {
+    std::string group, filter;
+    bool validShare = true;
+    bool isShared   = parseSharedSubscription(req.filter, group, filter, validShare);
+    if (!isShared) {
+      filter = req.filter;
+    }
+    if ((isShared && !validShare) || !isValidTopicFilter(filter)) {
+      codes.push_back(v == MQTT_V5 ? RC_TOPIC_FILTER_INVALID : 0x80);
+      continue;
+    }
+    if (isShared && !m_settings.sharedSubscriptionsAvailable) {
+      codes.push_back(v == MQTT_V5 ? RC_SHARED_SUBS_NOT_SUPPORTED : 0x80);
+      continue;
+    }
+    if (isShared && req.noLocal) {
+      protocolClose(c, RC_PROTOCOL_ERROR, "No Local on a shared subscription");
+      return;
+    }
+    if (hasWildcard(filter) && !m_settings.wildcardSubscriptionAvailable) {
+      codes.push_back(v == MQTT_V5 ? RC_WILDCARD_SUBS_NOT_SUPPORTED : 0x80);
+      continue;
+    }
+    filter = s->mountPoint + filter;
+    if (!m_auth.aclCheck(c->user, c->username, c->clientId, filter, ACL_SUBSCRIBE)) {
+      codes.push_back(v == MQTT_V5 ? RC_NOT_AUTHORIZED : 0x80);
+      continue;
+    }
+    Subscription sub;
+    sub.filter            = filter;
+    sub.shareGroup        = isShared ? group : "";
+    sub.fullFilter        = isShared ? ("$share/" + group + "/" + filter) : filter;
+    sub.qos               = std::min(req.qos, m_settings.maxQos);
+    sub.noLocal           = req.noLocal;
+    sub.retainAsPublished = req.retainAsPublished;
+    sub.retainHandling    = req.retainHandling;
+    sub.subscriptionId    = subId;
+    bool isNew            = !s->subs.count(sub.fullFilter);
+    s->subs[sub.fullFilter] = sub;
+    m_tree.add(sub.filter, { s->clientId, sub.fullFilter });
+    codes.push_back(sub.qos);
+    added.emplace_back(sub, isNew);
+  }
+
+  write(c, encodeSuback(v, pkt.packetId, codes, Properties()));
+
+  // Retained messages after the SUBACK (not for shared subscriptions)
+  for (auto const &a : added) {
+    const Subscription &sub = a.first;
+    if (!sub.shareGroup.empty() || sub.retainHandling == 2 || (sub.retainHandling == 1 && !a.second)) {
+      continue;
+    }
+    sendRetained(s, sub);
+  }
+}
+
+void
+Broker::sendRetained(Session *s, const Subscription &sub)
+{
+  int64_t now = nowWall();
+  std::vector<MessagePtr> matches;
+  for (auto it = m_retained.begin(); it != m_retained.end();) {
+    if (it->second->expiresAt && it->second->expiresAt <= now) {
+      it = m_retained.erase(it);
+      continue;
+    }
+    if (topicMatches(sub.filter, it->first)) {
+      matches.push_back(it->second);
+    }
+    ++it;
+  }
+  std::vector<uint32_t> ids;
+  if (sub.subscriptionId) {
+    ids.push_back(sub.subscriptionId);
+  }
+  for (auto const &m : matches) {
+    uint8_t qos = m_settings.upgradeOutgoingQos ? sub.qos : std::min(m->qos, sub.qos);
+    deliverTo(s, m, qos, true, ids);
+  }
+}
+
+void
+Broker::handleUnsubscribe(Connection *c, const RawPacket &raw)
+{
+  UnsubscribePacket pkt;
+  DecodeError err;
+  if (!decodeUnsubscribe(raw, c->version, pkt, err)) {
+    protocolClose(c, err.reason, err.text);
+    return;
+  }
+  Session *s = c->session;
+  std::vector<uint8_t> codes;
+  for (auto const &f : pkt.topics) {
+    std::string group, filter;
+    bool valid    = true;
+    bool isShared = parseSharedSubscription(f, group, filter, valid);
+    std::string full =
+      isShared ? ("$share/" + group + "/" + s->mountPoint + filter) : (s->mountPoint + f);
+    auto it = s->subs.find(full);
+    if (it == s->subs.end()) {
+      codes.push_back(RC_NO_SUBSCRIPTION_EXISTED);
+      continue;
+    }
+    m_tree.remove(it->second.filter, { s->clientId, full });
+    s->subs.erase(it);
+    codes.push_back(RC_SUCCESS);
+  }
+  write(c, encodeUnsuback(c->version, pkt.packetId, codes, Properties()));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// DISCONNECT
+//
+
+void
+Broker::handleDisconnect(Connection *c, const RawPacket &raw)
+{
+  DisconnectPacket pkt;
+  DecodeError err;
+  if (!decodeDisconnect(raw, c->version, pkt, err)) {
+    protocolClose(c, err.reason, err.text);
+    return;
+  }
+  if (c->version == MQTT_V5 && pkt.props.sessionExpiry) {
+    if (c->sessionExpiry == 0 && *pkt.props.sessionExpiry != 0) {
+      protocolClose(c, RC_PROTOCOL_ERROR, "Session expiry set after 0");
+      return;
+    }
+    c->sessionExpiry            = *pkt.props.sessionExpiry;
+    c->session->expiryInterval  = c->sessionExpiry;
+  }
+  bool withWill = (c->version == MQTT_V5 && pkt.reason == RC_DISCONNECT_WITH_WILL);
+  if (!withWill) {
+    c->will.reset();
+  }
+  endConnection(c, withWill);
+  c->closing = true;
+  c->link->close();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Session end, wills
+//
+
+void
+Broker::endConnection(Connection *c, bool publishWillNow)
+{
+  Session *s = c->session;
+  if (!s) {
+    return;
+  }
+  if (s->conn == c) {
+    s->conn           = nullptr;
+    s->disconnectedAt = nowWall();
+    if (m_stats.clientsConnected) {
+      m_stats.clientsConnected--;
+    }
+  }
+  c->session = nullptr;
+  if (publishWillNow && c->will) {
+    Message w;
+    uint32_t delay = 0;
+    if (buildWill(s, c, w, delay)) {
+      scheduleOrPublishWill(s, w, delay);
+    }
+  }
+  c->will.reset();
+  if (s->expiryInterval == 0) {
+    if (s->pendingWill) {
+      Message w = *s->pendingWill;
+      s->pendingWill.reset();
+      publish(w);
+    }
+    removeSession(s->clientId);
+  }
+}
+
+bool
+Broker::buildWill(Session *s, Connection *c, Message &w, uint32_t &delay)
+{
+  if (!c->will) {
+    return false;
+  }
+  w.topic           = s->mountPoint + c->will->topic;
+  w.payload         = c->will->payload;
+  w.qos             = c->will->qos;
+  w.retain          = c->will->retain;
+  w.payloadFormat   = c->will->props.payloadFormat;
+  w.contentType     = c->will->props.contentType;
+  w.responseTopic   = c->will->props.responseTopic;
+  w.correlationData = c->will->props.correlationData;
+  w.userProperties  = c->will->props.userProperties;
+  if (c->will->props.messageExpiry) {
+    w.expiresAt = nowWall() + *c->will->props.messageExpiry;
+  }
+  w.originClientId = s->clientId;
+  delay            = c->will->props.willDelay.value_or(0);
+  c->will.reset();
+  // The ACL and VSCP rights are checked when the will is published
+  return m_auth.aclCheck(s->user, s->username, s->clientId, w.topic, ACL_WRITE) &&
+         (!m_settings.checkVscpRights ||
+          AuthManager::vscpPublishAllowed(s->user.get(), m_auth.anonymousRights(), w.payload));
+}
+
+void
+Broker::publishWill(Session *s, Connection *c)
+{
+  Message w;
+  uint32_t delay = 0;
+  if (buildWill(s, c, w, delay)) {
+    publish(w);
+  }
+}
+
+void
+Broker::scheduleOrPublishWill(Session *s, const Message &will, uint32_t delay)
+{
+  uint32_t effective = std::min(delay, s->expiryInterval);
+  if (effective == 0) {
+    publish(will);
+    return;
+  }
+  s->pendingWill = will;
+  s->willAt      = nowWall() + effective;
+}
+
+void
+Broker::removeSession(const std::string &clientId)
+{
+  auto it = m_sessions.find(clientId);
+  if (it == m_sessions.end()) {
+    return;
+  }
+  Session *s = it->second.get();
+  for (auto const &sub : s->subs) {
+    m_tree.remove(sub.second.filter, { s->clientId, sub.first });
+  }
+  if (s->conn) {
+    s->conn->session = nullptr;
+  }
+  m_sessions.erase(it);
+}
+
+void
+Broker::shutdown(void)
+{
+  for (auto c : m_connections) {
+    if (c->closing) {
+      continue;
+    }
+    if (c->connected && c->version == MQTT_V5) {
+      write(c, encodeDisconnect(MQTT_V5, RC_SERVER_SHUTTING_DOWN, Properties()));
+    }
+    c->will.reset(); // Wills are not sent because the broker stops
+    c->closing = true;
+    c->link->close();
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Posting from other threads
+//
+
+void
+Broker::post(std::function<void()> fn)
+{
+  {
+    std::lock_guard<std::mutex> lock(m_postMutex);
+    m_posted.push_back(std::move(fn));
+  }
+  if (m_wakeup) {
+    m_wakeup();
+  }
+}
+
+void
+Broker::processPosted(void)
+{
+  std::vector<std::function<void()>> work;
+  {
+    std::lock_guard<std::mutex> lock(m_postMutex);
+    work.swap(m_posted);
+  }
+  for (auto &fn : work) {
+    fn();
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// tick
+//
+
+void
+Broker::tick(void)
+{
+  int64_t now  = nowMs();
+  int64_t wall = nowWall();
+
+  // Connect timeout and keep alive (1.5 times the keep alive)
+  for (auto c : m_connections) {
+    if (c->closing) {
+      continue;
+    }
+    if (!c->connected) {
+      if (m_settings.connectTimeout && now - c->openedAt > (int64_t) m_settings.connectTimeout * 1000) {
+        spdlog::debug("MQTT broker: no CONNECT from {}", c->link->remoteAddress());
+        c->closing = true;
+        c->link->close();
+      }
+      continue;
+    }
+    if (c->keepAlive && now - c->lastReceived > (int64_t) c->keepAlive * 1500) {
+      protocolClose(c, RC_KEEP_ALIVE_TIMEOUT, "Keep alive timeout");
+    }
+  }
+
+  if (wall != m_lastExpiry) {
+    m_lastExpiry = wall;
+    // Delayed wills and expired sessions
+    std::vector<std::string> expired;
+    for (auto &e : m_sessions) {
+      Session *s = e.second.get();
+      if (s->conn) {
+        continue;
+      }
+      if (s->pendingWill && wall >= s->willAt) {
+        Message w = *s->pendingWill;
+        s->pendingWill.reset();
+        publish(w);
+      }
+      if (s->expiryInterval != SESSION_NEVER_EXPIRES &&
+          wall >= s->disconnectedAt + (int64_t) s->expiryInterval) {
+        expired.push_back(s->clientId);
+      }
+    }
+    for (auto const &id : expired) {
+      auto it = m_sessions.find(id);
+      if (it != m_sessions.end() && it->second->pendingWill) {
+        Message w = *it->second->pendingWill;
+        it->second->pendingWill.reset();
+        publish(w);
+      }
+      spdlog::debug("MQTT broker: session {} expired", id);
+      removeSession(id);
+      m_stats.clientsExpired++;
+    }
+    // Expired retained messages
+    for (auto it = m_retained.begin(); it != m_retained.end();) {
+      if (it->second->expiresAt && it->second->expiresAt <= wall) {
+        it = m_retained.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+  }
+
+  if (m_settings.sysInterval && wall - m_lastSys >= (int64_t) m_settings.sysInterval) {
+    m_lastSys = wall;
+    updateSys();
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// $SYS
+//
+
+void
+Broker::sysPublish(const std::string &topic, const std::string &value)
+{
+  auto it = m_sysLast.find(topic);
+  if (it != m_sysLast.end() && it->second == value) {
+    return;
+  }
+  m_sysLast[topic] = value;
+  Message m;
+  m.topic   = topic;
+  m.payload = value;
+  m.retain  = true;
+  publish(m);
+}
+
+void
+Broker::updateSys(void)
+{
+  int64_t wall = nowWall();
+  uint64_t stored = 0;
+  for (auto const &s : m_sessions) {
+    stored += s.second->queue.size() + s.second->inflight.size();
+  }
+  stored += m_retained.size();
+
+  auto num = [](uint64_t v) { return std::to_string(v); };
+  sysPublish("$SYS/broker/version", m_settings.versionString);
+  sysPublish("$SYS/broker/uptime", std::to_string(wall - m_startWall) + " seconds");
+  sysPublish("$SYS/broker/clients/total", num(m_sessions.size()));
+  sysPublish("$SYS/broker/clients/connected", num(m_stats.clientsConnected));
+  sysPublish("$SYS/broker/clients/active", num(m_stats.clientsConnected));
+  sysPublish("$SYS/broker/clients/disconnected", num(m_sessions.size() - std::min<uint64_t>(m_sessions.size(), m_stats.clientsConnected)));
+  sysPublish("$SYS/broker/clients/inactive", num(m_sessions.size() - std::min<uint64_t>(m_sessions.size(), m_stats.clientsConnected)));
+  sysPublish("$SYS/broker/clients/maximum", num(m_stats.clientsMaximum));
+  sysPublish("$SYS/broker/clients/expired", num(m_stats.clientsExpired));
+  sysPublish("$SYS/broker/messages/received", num(m_stats.messagesReceived));
+  sysPublish("$SYS/broker/messages/sent", num(m_stats.messagesSent));
+  sysPublish("$SYS/broker/messages/stored", num(stored));
+  sysPublish("$SYS/broker/store/messages/count", num(stored));
+  sysPublish("$SYS/broker/publish/messages/received", num(m_stats.publishReceived));
+  sysPublish("$SYS/broker/publish/messages/sent", num(m_stats.publishSent));
+  sysPublish("$SYS/broker/publish/messages/dropped", num(m_stats.publishDropped));
+  sysPublish("$SYS/broker/bytes/received", num(m_stats.bytesReceived));
+  sysPublish("$SYS/broker/bytes/sent", num(m_stats.bytesSent));
+  sysPublish("$SYS/broker/subscriptions/count", num(m_tree.size()));
+  sysPublish("$SYS/broker/retained messages/count", num(m_retained.size()));
+
+  // Load averages, per minute, over 1, 5 and 15 minutes
+  if (m_lastLoad) {
+    double interval = (double) (wall - m_lastLoad);
+    if (interval > 0) {
+      struct Src {
+        const char *name;
+        uint64_t value;
+      } srcs[] = { { "messages/received", m_stats.messagesReceived },
+                   { "messages/sent", m_stats.messagesSent },
+                   { "publish/received", m_stats.publishReceived },
+                   { "publish/sent", m_stats.publishSent },
+                   { "publish/dropped", m_stats.publishDropped },
+                   { "bytes/received", m_stats.bytesReceived },
+                   { "bytes/sent", m_stats.bytesSent },
+                   { "connections", m_stats.connectionsTotal } };
+      for (auto const &src : srcs) {
+        Load &l     = m_loads[src.name];
+        double rate = (double) (src.value - l.last) * 60.0 / interval;
+        l.last      = src.value;
+        l.m1 += (rate - l.m1) * (1.0 - std::exp(-interval / 60.0));
+        l.m5 += (rate - l.m5) * (1.0 - std::exp(-interval / 300.0));
+        l.m15 += (rate - l.m15) * (1.0 - std::exp(-interval / 900.0));
+        char buf[32];
+        std::string base = std::string("$SYS/broker/load/") + src.name;
+        snprintf(buf, sizeof(buf), "%.2f", l.m1);
+        sysPublish(base + "/1min", buf);
+        snprintf(buf, sizeof(buf), "%.2f", l.m5);
+        sysPublish(base + "/5min", buf);
+        snprintf(buf, sizeof(buf), "%.2f", l.m15);
+        sysPublish(base + "/15min", buf);
+      }
+    }
+  }
+  else {
+    m_loads["messages/received"].last = m_stats.messagesReceived;
+    m_loads["messages/sent"].last     = m_stats.messagesSent;
+    m_loads["publish/received"].last  = m_stats.publishReceived;
+    m_loads["publish/sent"].last      = m_stats.publishSent;
+    m_loads["publish/dropped"].last   = m_stats.publishDropped;
+    m_loads["bytes/received"].last    = m_stats.bytesReceived;
+    m_loads["bytes/sent"].last        = m_stats.bytesSent;
+    m_loads["connections"].last       = m_stats.connectionsTotal;
+  }
+  m_lastLoad = wall;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Persistence
+//
+
+bool
+Broker::saveState(const std::string &path, std::string &error)
+{
+  nlohmann::json j;
+  j["format"] = "vscp-mqtt-broker";
+  j["version"] = 1;
+  j["saved"]  = nowWall();
+
+  nlohmann::json retained = nlohmann::json::array();
+  for (auto const &r : m_retained) {
+    if (r.first.compare(0, 5, "$SYS/") == 0) {
+      continue;
+    }
+    retained.push_back(messageToJson(*r.second));
+  }
+  j["retained"] = retained;
+
+  nlohmann::json sessions = nlohmann::json::array();
+  int64_t wall            = nowWall();
+  for (auto const &e : m_sessions) {
+    const Session *s = e.second.get();
+    if (s->expiryInterval == 0) {
+      continue;
+    }
+    nlohmann::json js;
+    js["client-id"]      = s->clientId;
+    js["username"]       = s->username;
+    js["mount-point"]    = s->mountPoint;
+    js["protocol"]       = s->version;
+    js["expiry"]         = s->expiryInterval;
+    js["disconnected-at"] = s->conn ? wall : s->disconnectedAt;
+    js["next-packet-id"] = s->nextPacketId;
+    nlohmann::json subs  = nlohmann::json::array();
+    for (auto const &sub : s->subs) {
+      nlohmann::json jsub;
+      jsub["full-filter"]        = sub.second.fullFilter;
+      jsub["filter"]             = sub.second.filter;
+      jsub["share-group"]        = sub.second.shareGroup;
+      jsub["qos"]                = sub.second.qos;
+      jsub["no-local"]           = sub.second.noLocal;
+      jsub["retain-as-published"] = sub.second.retainAsPublished;
+      jsub["retain-handling"]    = sub.second.retainHandling;
+      jsub["subscription-id"]    = sub.second.subscriptionId;
+      subs.push_back(jsub);
+    }
+    js["subscriptions"] = subs;
+    nlohmann::json inflight = nlohmann::json::array();
+    for (auto const &f : s->inflight) {
+      nlohmann::json jf;
+      jf["packet-id"] = f.first;
+      jf["state"]     = (int) f.second.state;
+      jf["qos"]       = f.second.qos;
+      jf["retain"]    = f.second.retain;
+      jf["sub-ids"]   = f.second.subIds;
+      jf["message"]   = messageToJson(*f.second.msg);
+      inflight.push_back(jf);
+    }
+    js["inflight"] = inflight;
+    nlohmann::json queue = nlohmann::json::array();
+    for (auto const &q : s->queue) {
+      nlohmann::json jq;
+      jq["qos"]     = q.qos;
+      jq["retain"]  = q.retain;
+      jq["sub-ids"] = q.subIds;
+      jq["message"] = messageToJson(*q.msg);
+      queue.push_back(jq);
+    }
+    js["queue"]        = queue;
+    js["awaiting-rel"] = std::vector<uint16_t>(s->awaitingRel.begin(), s->awaitingRel.end());
+    if (s->pendingWill) {
+      js["will"]    = messageToJson(*s->pendingWill);
+      js["will-at"] = s->willAt;
+    }
+    sessions.push_back(js);
+  }
+  j["sessions"] = sessions;
+
+  std::string tmp = path + ".new";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      error = "Can not write " + tmp;
+      return false;
+    }
+    out << j.dump();
+    if (!out) {
+      error = "Write to " + tmp + " failed";
+      return false;
+    }
+  }
+#ifdef WIN32
+  std::remove(path.c_str());
+#endif
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    error = "Can not rename " + tmp + " to " + path;
+    return false;
+  }
+  return true;
+}
+
+bool
+Broker::loadState(const std::string &path, std::string &error)
+{
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return true; // Nothing saved yet
+  }
+  nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+  if (j.is_discarded() || !j.is_object() || j.value("format", "") != "vscp-mqtt-broker") {
+    error = path + " is not a broker state file";
+    return false;
+  }
+  int64_t wall = nowWall();
+  try {
+    for (auto const &r : j.value("retained", nlohmann::json::array())) {
+      MessagePtr m = messageFromJson(r);
+      if (!m->topic.empty() && !(m->expiresAt && m->expiresAt <= wall)) {
+        m_retained[m->topic] = m;
+      }
+    }
+    for (auto const &js : j.value("sessions", nlohmann::json::array())) {
+      auto s            = std::make_unique<Session>();
+      s->clientId       = js.value("client-id", "");
+      s->username       = js.value("username", "");
+      s->mountPoint     = js.value("mount-point", "");
+      s->version        = js.value("protocol", MQTT_V311);
+      s->expiryInterval = js.value("expiry", (uint32_t) 0);
+      s->disconnectedAt = js.value("disconnected-at", wall);
+      s->nextPacketId   = js.value("next-packet-id", (uint16_t) 1);
+      if (s->clientId.empty() ||
+          (s->expiryInterval != SESSION_NEVER_EXPIRES && wall >= s->disconnectedAt + (int64_t) s->expiryInterval)) {
+        continue;
+      }
+      // The user as configured now (the rights may have changed)
+      s->user = m_auth.findUser(s->username);
+      for (auto const &jsub : js.value("subscriptions", nlohmann::json::array())) {
+        Subscription sub;
+        sub.fullFilter        = jsub.value("full-filter", "");
+        sub.filter            = jsub.value("filter", "");
+        sub.shareGroup        = jsub.value("share-group", "");
+        sub.qos               = jsub.value("qos", 0);
+        sub.noLocal           = jsub.value("no-local", false);
+        sub.retainAsPublished = jsub.value("retain-as-published", false);
+        sub.retainHandling    = jsub.value("retain-handling", 0);
+        sub.subscriptionId    = jsub.value("subscription-id", (uint32_t) 0);
+        if (sub.fullFilter.empty() || sub.filter.empty()) {
+          continue;
+        }
+        s->subs[sub.fullFilter] = sub;
+        m_tree.add(sub.filter, { s->clientId, sub.fullFilter });
+      }
+      for (auto const &jf : js.value("inflight", nlohmann::json::array())) {
+        Inflight f;
+        f.state  = (Inflight::State) jf.value("state", 0);
+        f.qos    = jf.value("qos", 1);
+        f.retain = jf.value("retain", false);
+        f.subIds = jf.value("sub-ids", std::vector<uint32_t>());
+        f.msg    = messageFromJson(jf["message"]);
+        s->inflight[jf.value("packet-id", (uint16_t) 0)] = f;
+      }
+      for (auto const &jq : js.value("queue", nlohmann::json::array())) {
+        Queued q;
+        q.qos    = jq.value("qos", 0);
+        q.retain = jq.value("retain", false);
+        q.subIds = jq.value("sub-ids", std::vector<uint32_t>());
+        q.msg    = messageFromJson(jq["message"]);
+        s->queuedBytes += q.msg->payload.size();
+        s->queue.push_back(q);
+      }
+      for (auto pid : js.value("awaiting-rel", std::vector<uint16_t>())) {
+        s->awaitingRel.insert(pid);
+      }
+      if (js.contains("will")) {
+        MessagePtr w   = messageFromJson(js["will"]);
+        s->pendingWill = *w;
+        s->willAt      = js.value("will-at", wall);
+      }
+      std::string id  = s->clientId;
+      m_sessions[id]  = std::move(s);
+    }
+  }
+  catch (const std::exception &ex) {
+    error = std::string("Bad broker state file: ") + ex.what();
+    return false;
+  }
+  spdlog::info("MQTT broker: restored {} retained messages and {} sessions from {}",
+               m_retained.size(),
+               m_sessions.size(),
+               path);
+  return true;
+}
+
+} // namespace vscpbroker

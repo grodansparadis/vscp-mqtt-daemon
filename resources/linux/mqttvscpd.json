@@ -25,6 +25,22 @@
     "udp-host" : "127.0.0.1",
     "udp-port" : 9999
   },
+  "remoteuser": [],
+  "broker": {
+    "enable": false,
+    "allow-anonymous": false,
+    "anonymous-rights": "user",
+    "check-vscp-rights": true,
+    "persistence": true,
+    "persistence-file": "/var/lib/vscp/mqttvscpd/broker.json",
+    "autosave-interval": 1800,
+    "sys-interval": 10,
+    "listeners": [
+      { "type": "mqtt", "address": "", "port": 1883 }
+    ],
+    "acl": [],
+    "bridges": []
+  },
   "mqtt": {
     "bind": "",
     "host": "test.mosquitto.org",

@@ -27,8 +27,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install cjson expat mosquitto openssl pandoc
-          echo "BREW_PREFIXES=$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson)" >> "$GITHUB_ENV"
+          brew install cjson expat libsodium mosquitto openssl pandoc pkgconf
+          echo "BREW_PREFIXES=$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson);$(brew --prefix libsodium)" >> "$GITHUB_ENV"
 
       - name: Configure
         shell: bash

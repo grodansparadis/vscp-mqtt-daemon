@@ -91,8 +91,69 @@ set(MQTTVSCPD_SOURCES
     src/devicethread.cpp
     src/mqttvscpd.cpp)
 
+# The internal MQTT broker (optional at run time, "broker" in the configuration)
+set(MQTTVSCPD_BROKER_SOURCES
+    src/broker/mqtt_packet.cpp
+    src/broker/mqtt_topic.cpp
+    src/broker/mqtt_auth.cpp
+    src/broker/mqtt_broker.cpp
+    src/broker/mqtt_server.cpp
+    src/broker/mqtt_bridge.cpp
+    src/broker/mqtt_service.cpp)
+
 if(WIN32)
     list(APPEND MQTTVSCPD_SOURCES src/pch.cpp)
+endif()
+
+find_package(OpenSSL REQUIRED)
+
+# libsodium checks the argon2 password hashes made by vscp-mkpasswd
+find_package(unofficial-sodium CONFIG QUIET)
+if(TARGET unofficial-sodium::sodium)
+    set(MQTTVSCPD_SODIUM_TARGET unofficial-sodium::sodium)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+    set(MQTTVSCPD_SODIUM_TARGET PkgConfig::SODIUM)
+endif()
+
+# libmosquitto is used by the broker's bridges
+find_path(MQTTVSCPD_MOSQUITTO_INCLUDE_DIR mosquitto.h)
+find_library(MQTTVSCPD_MOSQUITTO_LIBRARY NAMES mosquitto libmosquitto)
+if(NOT MQTTVSCPD_MOSQUITTO_INCLUDE_DIR OR NOT MQTTVSCPD_MOSQUITTO_LIBRARY)
+    message(FATAL_ERROR "libmosquitto headers and library are required to build mqttvscpd.")
+endif()
+
+add_library(mqttvscpd_broker STATIC ${MQTTVSCPD_BROKER_SOURCES})
+# std::optional; also raises the daemon and the tests to C++17
+target_compile_features(mqttvscpd_broker PUBLIC cxx_std_17)
+target_include_directories(mqttvscpd_broker
+    PUBLIC
+        src/broker
+        ${MQTTVSCPD_MOSQUITTO_INCLUDE_DIR}
+    PRIVATE
+        ${vscp_SOURCE_DIR}/src/vscp/common)
+target_link_libraries(mqttvscpd_broker
+    PUBLIC
+        vscp_common
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ${MQTTVSCPD_SODIUM_TARGET}
+        ${MQTTVSCPD_MOSQUITTO_LIBRARY})
+if(WIN32)
+    target_link_libraries(mqttvscpd_broker PUBLIC ws2_32)
+    target_compile_definitions(mqttvscpd_broker
+        PUBLIC
+            _CRT_SECURE_NO_WARNINGS
+            _WINSOCK_DEPRECATED_NO_WARNINGS
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX)
+    if(MSVC)
+        target_compile_options(mqttvscpd_broker PRIVATE /utf-8)
+    endif()
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(mqttvscpd_broker PUBLIC Threads::Threads)
 endif()
 
 add_executable(mqttvscpd ${MQTTVSCPD_SOURCES})
@@ -104,8 +165,15 @@ target_include_directories(mqttvscpd
 
 target_link_libraries(mqttvscpd
     PRIVATE
+        mqttvscpd_broker
         vscp_common
         SQLite::SQLite3)
+
+option(MQTTVSCPD_BUILD_TESTS "Build the tests of the internal MQTT broker" OFF)
+if(MQTTVSCPD_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
 
 if(WIN32)
     find_package(Threads REQUIRED)

@@ -33,6 +33,7 @@
 #include "vscp_database.h"
 
 #include <devicelist.h>
+#include "broker/mqtt_service.h"
 #include <mqtt.h>
 #include <vscp.h>
 #include <vscpmqtt.h>
@@ -311,6 +312,19 @@ public:
   vscpClientMqtt m_mqttClient;
 
   json m_mqttConfig;
+
+  /*!
+    The internal MQTT broker. Used when "broker"/"enable" is true in the
+    configuration. MQTT clients with host "" or "internal" (or no host)
+    connect to it.
+  */
+  vscpbroker::BrokerService m_broker;
+
+  /*!
+    Start the internal broker (when enabled) and point the MQTT clients
+    that ask for it at it.
+  */
+  bool startBroker(void);
 
   /*!
    Base topic for VSCP MQTT daemon info. Should end with slash

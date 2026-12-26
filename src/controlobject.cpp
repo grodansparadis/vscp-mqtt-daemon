@@ -583,6 +583,52 @@ CControlObject::cleanup(void)
   // Disconnect in case were not
   m_mqttClient.disconnect();
 
+  // Last: the internal broker (saves its state)
+  m_broker.stop();
+
+  return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// startBroker
+//
+
+bool
+CControlObject::startBroker(void)
+{
+  if (!m_broker.isEnabled()) {
+    return true;
+  }
+
+  std::string error;
+  if (!m_broker.start(error)) {
+    spdlog::critical("controlobject: internal MQTT broker: {}", error);
+    return false;
+  }
+
+  // The daemon's own client
+  if (m_mqttConfig.is_null() || vscpbroker::BrokerService::wantsInternal(m_mqttConfig)) {
+    if (!m_mqttClient.initFromJson(m_broker.internalClientConfig(m_mqttConfig).dump())) {
+      spdlog::error("controlobject: can not point the MQTT client at the internal broker.");
+      return false;
+    }
+    spdlog::info("controlobject: MQTT client uses the internal broker (127.0.0.1:{})", m_broker.internalPort());
+  }
+
+  // Drivers
+  for (auto pDriver : m_deviceList.m_devItemList) {
+    if (nullptr == pDriver) {
+      continue;
+    }
+    if (pDriver->m_mqttConfig.is_object() && vscpbroker::BrokerService::wantsInternal(pDriver->m_mqttConfig)) {
+      if (!pDriver->m_mqttClient.initFromJson(m_broker.internalClientConfig(pDriver->m_mqttConfig).dump())) {
+        spdlog::error("controlobject: can not point driver {} at the internal broker.", pDriver->m_strName);
+        return false;
+      }
+      spdlog::debug("controlobject: driver {} uses the internal broker", pDriver->m_strName);
+    }
+  }
+
   return true;
 }
 
@@ -844,6 +890,12 @@ CControlObject::run(void)
   str += MQTTVSCPD_COPYRIGHT;
   spdlog::info(str.c_str());
   spdlog::debug("run");
+
+  // Internal broker
+  if (!startBroker()) {
+    spdlog::critical("controlobject: Failed to start the internal MQTT broker.");
+    return false;
+  }
 
   // init MQTT
   try {
@@ -2118,6 +2170,8 @@ CControlObject::readJSON(const json &j)
   }
   else {
 
+    m_mqttConfig = j["mqtt"];
+
     // Do MQTT configuration
     if (!m_mqttClient.initFromJson(j["mqtt"].dump())) {
       spdlog::error("ReadConfig: Failed to initialize MQTT.");
@@ -2314,6 +2368,20 @@ CControlObject::readJSON(const json &j)
     } // level II drivers
 
   } // drivers block
+
+  // ********************************************************************************
+  //                              Internal MQTT broker
+  // ********************************************************************************
+
+  if (j.contains("broker")) {
+    std::string error;
+    if (!m_broker.configure(j["broker"], j.contains("remoteuser") ? j["remoteuser"] : json(), error)) {
+      spdlog::error("ReadConfig: {}", error);
+      return false;
+    }
+    m_broker.setVersionString(std::string("mqttvscpd ") + MQTTVSCPD_DISPLAY_VERSION);
+    spdlog::debug("ReadConfig: internal broker is {}", m_broker.isEnabled() ? "enabled" : "disabled");
+  }
 
   return true;
 }

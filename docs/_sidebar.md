@@ -10,6 +10,9 @@
   * [Startup switches](startup_switches.md)
   * [Files and directory structure](files_and_directory_structure.md)
 
+* Internal MQTT broker
+  * [The internal MQTT broker](internal_mqtt_broker.md)
+
 * Subscribing
   * [Server subscriptions](subscribe_server.md)
   * [Driver subscriptions](subscribe_driver.md)

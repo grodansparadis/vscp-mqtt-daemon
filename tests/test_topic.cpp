@@ -1,0 +1,103 @@
+// Tests of topic names, filters and the subscription tree
+//
+// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+
+#include <gtest/gtest.h>
+
+#include "mqtt_topic.h"
+
+#include <algorithm>
+
+using namespace vscpbroker;
+
+TEST(Topic, ValidNames)
+{
+  EXPECT_TRUE(isValidTopicName("a/b/c"));
+  EXPECT_TRUE(isValidTopicName("/"));
+  EXPECT_TRUE(isValidTopicName("a//b"));
+  EXPECT_FALSE(isValidTopicName(""));
+  EXPECT_FALSE(isValidTopicName("a/+/c"));
+  EXPECT_FALSE(isValidTopicName("a/#"));
+  EXPECT_FALSE(isValidTopicName(std::string("a\0b", 3)));
+}
+
+TEST(Topic, ValidFilters)
+{
+  EXPECT_TRUE(isValidTopicFilter("#"));
+  EXPECT_TRUE(isValidTopicFilter("+"));
+  EXPECT_TRUE(isValidTopicFilter("a/+/c/#"));
+  EXPECT_TRUE(isValidTopicFilter("+/+"));
+  EXPECT_FALSE(isValidTopicFilter(""));
+  EXPECT_FALSE(isValidTopicFilter("a/#/c"));
+  EXPECT_FALSE(isValidTopicFilter("a+"));
+  EXPECT_FALSE(isValidTopicFilter("a/b#"));
+}
+
+TEST(Topic, Matching)
+{
+  EXPECT_TRUE(topicMatches("a/b/c", "a/b/c"));
+  EXPECT_TRUE(topicMatches("a/+/c", "a/b/c"));
+  EXPECT_TRUE(topicMatches("a/#", "a/b/c"));
+  EXPECT_TRUE(topicMatches("a/#", "a"));       // # also matches the parent
+  EXPECT_TRUE(topicMatches("+/+", "/b"));
+  EXPECT_TRUE(topicMatches("+", ""));
+  EXPECT_FALSE(topicMatches("a/+", "a/b/c"));
+  EXPECT_FALSE(topicMatches("a/b", "a/b/c"));
+  EXPECT_FALSE(topicMatches("#", "$SYS/broker/uptime"));
+  EXPECT_FALSE(topicMatches("+/broker/uptime", "$SYS/broker/uptime"));
+  EXPECT_TRUE(topicMatches("$SYS/#", "$SYS/broker/uptime"));
+}
+
+TEST(Topic, SharedSubscriptions)
+{
+  std::string group, filter;
+  bool valid = false;
+  EXPECT_TRUE(parseSharedSubscription("$share/g1/a/+", group, filter, valid));
+  EXPECT_TRUE(valid);
+  EXPECT_EQ(group, "g1");
+  EXPECT_EQ(filter, "a/+");
+  EXPECT_TRUE(parseSharedSubscription("$share/g1", group, filter, valid));
+  EXPECT_FALSE(valid);
+  EXPECT_TRUE(parseSharedSubscription("$share/g+/a", group, filter, valid));
+  EXPECT_FALSE(valid);
+  EXPECT_FALSE(parseSharedSubscription("a/b", group, filter, valid));
+}
+
+TEST(Topic, PatternCovers)
+{
+  EXPECT_TRUE(patternCoversFilter("#", "a/+/b"));
+  EXPECT_TRUE(patternCoversFilter("a/+", "a/b"));
+  EXPECT_TRUE(patternCoversFilter("a/+", "a/+"));
+  EXPECT_FALSE(patternCoversFilter("a/b", "a/+"));
+  EXPECT_FALSE(patternCoversFilter("a/+", "a/#"));
+  EXPECT_TRUE(patternCoversFilter("a/#", "a/#"));
+}
+
+TEST(Topic, Tree)
+{
+  SubscriptionTree t;
+  t.add("a/+/c", { "c1", "a/+/c" });
+  t.add("a/#", { "c2", "a/#" });
+  t.add("#", { "c3", "#" });
+  t.add("$SYS/#", { "c4", "$SYS/#" });
+  EXPECT_EQ(t.size(), 4u);
+
+  std::vector<SubscriptionTree::Key> out;
+  t.match("a/b/c", out);
+  EXPECT_EQ(out.size(), 3u);
+
+  out.clear();
+  t.match("$SYS/x", out);
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].clientId, "c4");
+
+  out.clear();
+  t.match("a", out); // a/# matches a
+  EXPECT_EQ(out.size(), 2u);
+
+  t.remove("a/#", { "c2", "a/#" });
+  out.clear();
+  t.match("a/b/c", out);
+  EXPECT_EQ(out.size(), 2u);
+  EXPECT_EQ(t.size(), 3u);
+}

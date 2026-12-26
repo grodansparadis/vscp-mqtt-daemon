@@ -73,7 +73,7 @@ Prepare the build environment with
 ```bash
 sudo apt update
 sudo apt install build-essential cmake
-sudo apt install git libssl-dev libsystemd-dev libexpat-dev libwrap0-dev libz-dev libmosquitto-dev libgtest-dev pandoc libcurl4-openssl-dev
+sudo apt install git libssl-dev libsystemd-dev libexpat-dev libwrap0-dev libz-dev libmosquitto-dev libsodium-dev libgtest-dev pandoc libcurl4-openssl-dev
 ```    
 to install the build tools and required libraries. `libwebsockets-dev` is needed on older versions of vscp.
 
