@@ -27,7 +27,11 @@ target_link_libraries(broker-tests
 
 if(WIN32)
     target_compile_definitions(broker-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-    # The vcpkg DLLs next to the test program (it does not start without them)
+    # The DLLs of the vscp library (built in _deps) and the vcpkg DLLs next to
+    # the test program: it does not start without them
+    add_custom_command(TARGET broker-tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:broker-tests> $<TARGET_FILE_DIR:broker-tests>
+        COMMAND_EXPAND_LISTS)
     if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
         file(GLOB MQTTVSCPD_TEST_DLLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/*.dll")
         if(MQTTVSCPD_TEST_DLLS)
