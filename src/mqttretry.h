@@ -72,7 +72,7 @@ mqttConnectWithRetry(vscpClientMqtt &client,
         tick();
       }
     }
-    delay = std::min(delay * 2, 60);
+    delay = (std::min)(delay * 2, 60); // (std::min): min is a macro on Windows
   }
   return false;
 }

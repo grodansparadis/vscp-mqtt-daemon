@@ -25,6 +25,18 @@ target_link_libraries(broker-tests
         GTest::gtest
         GTest::gtest_main)
 
+if(WIN32)
+    target_compile_definitions(broker-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    # The vcpkg DLLs next to the test program (it does not start without them)
+    if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
+        file(GLOB MQTTVSCPD_TEST_DLLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/*.dll")
+        if(MQTTVSCPD_TEST_DLLS)
+            add_custom_command(TARGET broker-tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MQTTVSCPD_TEST_DLLS} $<TARGET_FILE_DIR:broker-tests>)
+        endif()
+    endif()
+endif()
+
 # A plugin for the plugin tests
 add_library(test-broker-plugin MODULE test_plugin.c)
 target_include_directories(test-broker-plugin PRIVATE ${CMAKE_SOURCE_DIR}/src/broker)
@@ -33,7 +45,8 @@ add_dependencies(broker-tests test-broker-plugin)
 target_compile_definitions(broker-tests PRIVATE TEST_PLUGIN_PATH="$<TARGET_FILE:test-broker-plugin>")
 
 include(GoogleTest)
-gtest_discover_tests(broker-tests DISCOVERY_TIMEOUT 60)
+# PRE_TEST: the list is made when ctest runs, not at build time (slow under emulation)
+gtest_discover_tests(broker-tests DISCOVERY_TIMEOUT 120 DISCOVERY_MODE PRE_TEST)
 
 # Tests against the running daemon's listeners with the Mosquitto clients
 find_program(MOSQUITTO_PUB mosquitto_pub)

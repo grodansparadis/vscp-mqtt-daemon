@@ -248,6 +248,11 @@ pskServerCallback(SSL *ssl, const char *identity, unsigned char *psk, unsigned i
     spdlog::info("MQTT broker: unknown TLS-PSK identity {}", identity ? identity : "");
     return 0;
   }
+  // Remember the identity: SSL_get_psk_identity is empty with TLS 1.3 on some OpenSSL versions
+  auto *slot = static_cast<std::string *>(SSL_get_app_data(ssl));
+  if (slot) {
+    *slot = identity;
+  }
   memcpy(psk, key.data(), key.size());
   return (unsigned int) key.size();
 }
@@ -343,6 +348,7 @@ struct MqttServer::Conn : public ClientLink {
   bool closeAfterFlush = false;
   bool dead            = false;
   bool sslWantsWrite   = false;
+  std::string pskIdentity;            // Set by the TLS-PSK callback
   Broker::Connection *bc = nullptr;
   std::string remote;
   std::string identity;
@@ -713,6 +719,7 @@ MqttServer::acceptOn(Listener &l, intptr_t lfd)
     c->remote   = (l.cfg.type == ListenerConfig::UNIX) ? "" : addressString((struct sockaddr *) &ss);
     if (l.ctx) {
       c->ssl = SSL_new(l.ctx);
+      SSL_set_app_data(c->ssl, &c->pskIdentity);
       SSL_set_fd(c->ssl, (int) s);
       SSL_set_accept_state(c->ssl);
     }
@@ -839,7 +846,10 @@ MqttServer::handleRead(Conn *c)
     c->sslWantsWrite = false;
     // TLS-PSK: the identity is the user name (use-identity-as-username)
     const char *pskIdentity = SSL_get_psk_identity(c->ssl);
-    if (pskIdentity && *pskIdentity) {
+    if (!c->pskIdentity.empty()) {
+      c->identity = c->pskIdentity;
+    }
+    else if (pskIdentity && *pskIdentity) {
       c->identity = pskIdentity;
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
