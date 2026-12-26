@@ -7,6 +7,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+## v26.12.159 - 2026-12-26
+
 - New: an optional internal MQTT broker, so no separate broker (such as Mosquitto) is needed. Turn it on with `"broker": { "enable": true }`; the daemon and each driver use it when their `mqtt` `host` is `"internal"`, empty or not given, and other brokers as before. MQTT 3.1, 3.1.1 and 5.0 with QoS 0-2, retained messages, wills (with will delay), persistent sessions, shared subscriptions, subscription identifiers, topic aliases and message expiry. Listeners for MQTT, MQTT over TLS (client certificates, certificate name as user name), WebSockets, secure WebSockets and Unix sockets, each with an optional mount point and connection limit. Users are the `remoteuser` users of the configuration, as in the VSCP TCP/IP daemon (argon2 passwords from vscp-mkpasswd, privileges, allowed remotes, allowed events and filters), plus Mosquitto password files. ACLs as JSON or a Mosquitto ACL file, VSCP send and receive rights for VSCP event payloads, $SYS topics, persistence to disk, and bridges to other brokers. See docs/internal_mqtt_broker.md
 - Build: needs libsodium (libsodium-dev, Homebrew libsodium, vcpkg libsodium) and C++17
 - Broker: MQTT 5 enhanced authentication with SCRAM-SHA-512 and re-authentication, for `$7$` password-file users and dynamic security clients

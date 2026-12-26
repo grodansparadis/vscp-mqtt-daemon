@@ -235,7 +235,7 @@ With `check-vscp-rights` on (the default), the broker looks at every payload. Wh
 
 Payloads that are not VSCP events are not affected. A refused publish is dropped. An MQTT 5 client is told with the reason code "not authorized" when it published with QoS 1 or 2.
 
-The rights are bits, the same as in the VSCP TCP/IP daemon: `send-events` 0x00010000, `l1ctrl-events` 0x00020000, `l2ctrl-events` 0x00040000, `hlo-events` 0x00080000, `receive-events` 0x00100000. (Before version 26.12.x `l2ctrl-events` and `hlo-events` were the same bit, 0x00040000; a numeric privilege that relied on that now needs both bits.)
+The rights are bits, the same as in the VSCP TCP/IP daemon: `send-events` 0x00010000, `l1ctrl-events` 0x00020000, `l2ctrl-events` 0x00040000, `hlo-events` 0x00080000, `receive-events` 0x00100000. (Before version 26.12.159 `l2ctrl-events` and `hlo-events` were the same bit, 0x00040000; a numeric privilege that relied on that now needs both bits.)
 
 ### Access control
 
