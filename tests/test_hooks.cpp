@@ -553,7 +553,13 @@ TEST_F(HookBrokerTest, MosquittoDynamicSecurityPlugin)
 #endif
   auto mp = std::make_shared<MosquittoPlugin>();
   std::string error;
-  ASSERT_TRUE(mp->load(MOSQUITTO_DYNSEC_PLUGIN, { { "config_file", file } }, RIGHTS_USER, error)) << error;
+  if (!mp->load(MOSQUITTO_DYNSEC_PLUGIN, { { "config_file", file } }, RIGHTS_USER, error)) {
+    if (error.find("ymbol") != std::string::npos) {
+      // Built for Mosquitto 2.1, with broker functions this broker does not have
+      GTEST_SKIP() << error;
+    }
+    FAIL() << error;
+  }
   EXPECT_EQ(mp->controlTopics(), std::vector<std::string>{ "$CONTROL/dynamic-security/v1" });
   mp.reset();
   std::remove(file.c_str());

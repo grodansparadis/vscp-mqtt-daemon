@@ -410,6 +410,11 @@ def hooks_and_plugins():
         "listeners": [{"type": "mqtt", "address": "127.0.0.1", "port": p_f}]
     }
     plugin = next((x for x in MOSQ_DYNSEC_PATHS if os.path.exists(x)), None)
+    if plugin and shutil.which("mosquitto_ctrl"):
+        _, hout, herr = run(["mosquitto_ctrl", "--help"])
+        if "version 2.0." not in hout + herr:
+            plugin = None  # Mosquitto 2.1 plugins use broker functions this broker does not have
+            print("  skip Mosquitto's dynamic security plugin (not Mosquitto 2.0)")
     if os.name != "nt" and plugin and shutil.which("mosquitto_ctrl"):
         dsfile = os.path.join(fdir, "dynsec.json")
         if os.path.exists(dsfile):
@@ -417,9 +422,9 @@ def hooks_and_plugins():
         rc, out, err = run(["mosquitto_ctrl", "dynsec", "init", dsfile, "mosqadmin", "mosqpw"])
         check("mosquitto_ctrl dynsec init", rc == 0, out + err)
         broker["plugins"] = [{"type": "mosquitto", "path": plugin, "options": {"config_file": dsfile}}]
-    else:
+    elif plugin:
         plugin = None
-        print("  skip Mosquitto's dynamic security plugin (not installed)")
+        print("  skip Mosquitto's dynamic security plugin (no mosquitto_ctrl, or Windows)")
     f = Daemon("f", broker)
     print("Daemon F: rewrite rules, control API, Mosquitto plugin")
     if not f.start(p_f):

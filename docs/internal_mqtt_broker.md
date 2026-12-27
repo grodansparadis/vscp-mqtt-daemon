@@ -521,7 +521,7 @@ Both templates of a rule see the message as it was before that rule. The rules a
 
 ### Mosquitto plugins
 
-On Linux and macOS the broker loads plugins made for Mosquitto 2 (plugin interface version 5), such as Mosquitto's own `mosquitto_dynamic_security.so`, with `"type": "mosquitto"`. The options are given to the plugin as in `plugin_opt_*`.
+On Linux and macOS the broker loads plugins made for Mosquitto 2.0 (plugin interface version 5), such as Mosquitto's own `mosquitto_dynamic_security.so`, with `"type": "mosquitto"`. The options are given to the plugin as in `plugin_opt_*`.
 
 ```json
 "plugins": [
@@ -534,7 +534,7 @@ The events `MOSQ_EVT_BASIC_AUTH`, `ACL_CHECK`, `EXT_AUTH_START`, `EXT_AUTH_CONTI
 
 As in Mosquitto, a topic check that all of a plugin's callbacks defer is refused for the clients that plugin logged in. The daemon's own users go on to the broker's ACLs.
 
-Not there: plugin interface versions 2 to 4, `MOSQ_EVT_CONNECT` and `MOSQ_EVT_SUBSCRIBE` (Mosquitto 2.1), `mosquitto_set_username`, client certificates for plugins, and MQTT 5 properties (plugins get none). On Windows, Mosquitto plugins can not be loaded.
+Plugins built for Mosquitto 2.1 that call its newer broker functions (such as 2.1's own dynamic security plugin, which uses `mosquitto_apply_on_all_clients`) do not load; the error names the missing function. Not there either: plugin interface versions 2 to 4, `MOSQ_EVT_CONNECT` and `MOSQ_EVT_SUBSCRIBE` (Mosquitto 2.1), `mosquitto_set_username`, client certificates for plugins, and MQTT 5 properties (plugins get none). On Windows, Mosquitto plugins can not be loaded.
 
 ### Control API
 

@@ -27,6 +27,12 @@
 // SOFTWARE.
 //
 
+#ifdef WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#endif
+
 #include "mqtt_template.h"
 #include "mqtt_auth.h"
 #include "mqtt_crypto.h"
