@@ -550,6 +550,10 @@ TEST(ExampleTemplates, Cookbook)
   d.topic   = "vscp/node";
   d.payload = R"({"vscpHead":0,"vscpClass":20,"vscpType":3,"obid":7,"timestamp_ns":1767323045000000000,)"
               R"("vscpGuid":"FF:FF:FF:FF:FF:FF:FF:FE:00:00:00:00:00:00:00:05","vscpData":[1,2,3]})";
+  Message e;
+  e.topic   = "vscp/node";
+  e.payload = R"({"vscpHead":0,"vscpClass":20,"vscpType":3,"vscpObId":9,"vscpDateTime":"2026-01-02T03:04:05Z",)"
+              R"("vscpTimeStamp":250,"vscpGuid":"FF:FF:FF:FF:FF:FF:FF:FE:00:00:00:00:00:00:00:05","vscpData":[1]})";
   const Case more[] = {
     { &d, "{{vscp.datetime}}", "2026-01-02T03:04:05Z" },
     { &d, "{{vscp.timestamp_ns}}", "1767323045000000000" },
@@ -558,6 +562,9 @@ TEST(ExampleTemplates, Cookbook)
     { &d, "{{vscp.obid}}", "7" },
     { &d, "{{vscp.data}}", "1,2,3" },
     { &d, "[{{vscp.value}}]", "[]" },
+    // The legacy keys, with a date (one month late before vscp b77097bc)
+    { &e, "{{vscp.datetime}} {{vscp.obid}}", "2026-01-02T03:04:05Z 9" },
+    { &e, "{{vscp.timestamp_ns}}", "1767323045000250000" },
   };
   for (auto const &c : more) {
     Template t;

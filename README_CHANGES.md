@@ -7,6 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- vscp library b77097bc: VSCP event dates read from JSON and XML were one month late (also in templates and the VSCP rights checks of the broker), and the legacy JSON key `vscpObId` is read
 - Broker: plugin interface version 2 with hooks at each step: connecting (refuse, change the user name), validating, connected, subscribe, unsubscribe, message in (change the topic, payload, QoS or retain, or drop it, before it is routed), message out (change a message for one receiver, or skip it), disconnected, tick and reload. Plugins get an API to publish, kick clients, change messages, set variables and use templates. The `hooks` list of a plugin turns hooks off. Version 1 plugins still load
 - Broker: templates with Mustache syntax (`{{topic.1}}`, `{{clientid}}`, `{{json.a.b}}`, `{{vscp.class}}`, `{{vscp.value}}`, `{{isotime}}`, `{{env.X}}`, filters, sections), compiled once, and `variables` in the configuration
 - Broker: `rewrite` rules that change topics and payloads with templates, or drop messages, for messages in or (per receiver) out, without a plugin

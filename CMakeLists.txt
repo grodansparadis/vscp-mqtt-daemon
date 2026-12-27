@@ -55,8 +55,8 @@ endif()
 #   curl -sL https://codeload.github.com/grodansparadis/vscp/tar.gz/<commit> | sha256sum
 FetchContent_Declare(
     vscp
-    URL https://codeload.github.com/grodansparadis/vscp/tar.gz/03b5b5ce9ffcee81df2413b6f80b65796431f4ca
-    URL_HASH SHA256=3227324c3baa91e6efc2a070e2746b7b1bc5c9eb37b8e2679f2dfb78f376b209
+    URL https://codeload.github.com/grodansparadis/vscp/tar.gz/b77097bc44cb4b210497d453f82ad177edae2f62
+    URL_HASH SHA256=c01641ab0b1507a8631e4251d1d88369169508de71dc08311d5e6dd86d3d7b02
     ${VSCP_FETCH_CONTENT_OPTIONS}
 )
 FetchContent_MakeAvailable(vscp)
