@@ -79,6 +79,22 @@ extern "C" {
 #define VSCP_BROKER_DISCONNECT_NORMAL 0 /* The client sent DISCONNECT */
 #define VSCP_BROKER_DISCONNECT_LOST   1 /* The connection was lost or closed by the broker */
 
+/* Bits of vscp_broker_client.vscp_rights (the same as in the VSCP TCP/IP daemon) */
+#define VSCP_BROKER_RIGHT_SHUTDOWN    0x80000000u /* The admin privilege */
+#define VSCP_BROKER_RIGHT_RESTART     0x40000000u
+#define VSCP_BROKER_RIGHT_INTERFACE   0x20000000u
+#define VSCP_BROKER_RIGHT_TEST        0x10000000u
+#define VSCP_BROKER_RIGHT_SETGUID     0x08000000u
+#define VSCP_BROKER_RIGHT_SETFILTER   0x04000000u
+#define VSCP_BROKER_RIGHT_RCV_EVENT   0x00100000u
+#define VSCP_BROKER_RIGHT_SEND_HLO    0x00080000u
+#define VSCP_BROKER_RIGHT_SEND_L2CTRL 0x00040000u
+#define VSCP_BROKER_RIGHT_SEND_L1CTRL 0x00020000u
+#define VSCP_BROKER_RIGHT_SEND_EVENT  0x00010000u
+#define VSCP_BROKER_RIGHT_WEB         0x00000040u
+#define VSCP_BROKER_RIGHT_WEBSOCKET   0x00000020u
+#define VSCP_BROKER_RIGHT_TCPIP       0x00000010u
+
 /* Log levels for api->log */
 #define VSCP_BROKER_LOG_DEBUG   0
 #define VSCP_BROKER_LOG_INFO    1
@@ -102,7 +118,8 @@ struct vscp_broker_client {
   int clean_start;
   int websocket;
   int bridge;               /* A Mosquitto bridge (try_private) */
-  uint32_t vscp_rights;     /* The user's VSCP rights (0 before authentication) */
+  uint32_t vscp_rights;     /* The user's VSCP rights, see VSCP_BROKER_RIGHT_* (anonymous
+                               clients: the anonymous rights; 0 before authentication) */
   int subscriptions;
   void *internal;           /* The broker's */
 };

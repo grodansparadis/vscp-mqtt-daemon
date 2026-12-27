@@ -370,6 +370,8 @@ How it works with the rest of the broker:
 
 ## Plugins
 
+See [Internal MQTT broker: examples](internal_mqtt_broker_examples.md) for a plugin for each hook, rewrite rules, templates with their results, Mosquitto plugins and the control API, all from `examples/broker` in the source.
+
 A plugin is a shared library that the broker loads at start. It can check logins and topic access, and it can hook into each step of a client's life: connecting, validating, connected, subscribing, each message received from a client (to change or drop it before it is routed), each message sent to a client (to change it for that client), and disconnecting. Its interface is the C header `vscp_broker_plugin.h` in the source (`src/broker`).
 
 ```json
@@ -407,6 +409,8 @@ A plugin exports these C functions. Only `vscp_broker_plugin_version` is require
 | `void vscp_broker_plugin_on_disconnected(void *ud, const struct vscp_broker_client *client, int reason)` | The client is gone: `VSCP_BROKER_DISCONNECT_NORMAL` or `_LOST`. |
 | `void vscp_broker_plugin_on_tick(void *ud, int64_t now_ms)` | About ten times a second. |
 | `void vscp_broker_plugin_on_reload(void *ud, const struct vscp_broker_plugin_opt *opts, int count)` | After a reload (SIGHUP). |
+
+`struct vscp_broker_client` has the client id, user name, address, listener, protocol version, keep alive, clean start, whether it is a WebSocket client or a bridge, its number of subscriptions and `vscp_rights`: the bits `VSCP_BROKER_RIGHT_*` of the user's VSCP rights (the broker's `anonymous-rights` for anonymous clients, 0 in `on_connecting`). `struct vscp_broker_message` has the topic, payload, QoS, retain flag and the publisher's client id.
 
 The checks and hooks return `VSCP_BROKER_PLUGIN_ALLOW`, `VSCP_BROKER_PLUGIN_DENY` or `VSCP_BROKER_PLUGIN_DEFER`. Dynamic security is asked first, then the rewrite rules, then the plugins in their order; for the checks, the first that does not defer decides, and when all defer, the broker's own users and ACLs do. A message passes through every message hook in turn, each seeing the changes of the ones before.
 
@@ -475,7 +479,7 @@ Templates are text with `{{name}}` tags, as in Mustache. The rewrite rules and p
 | `{{topic}}`, `{{topic.0}}`, `{{topic.1}}` ... | The topic, or one level of it (from 0). |
 | `{{payload}}`, `{{payloadlen}}`, `{{qos}}`, `{{retain}}` | The message. |
 | `{{json.a.b.0}}` | A value in a JSON payload (objects and arrays as JSON). |
-| `{{vscp.class}}`, `vscp.type`, `vscp.guid`, `vscp.nickname`, `vscp.head`, `vscp.obid`, `vscp.timestamp`, `vscp.datetime`, `vscp.data`, `vscp.sizedata` | A VSCP event in the payload (JSON, XML or string form). |
+| `{{vscp.class}}`, `vscp.type`, `vscp.guid`, `vscp.nickname`, `vscp.head`, `vscp.obid`, `vscp.datetime`, `vscp.timestamp_ns`, `vscp.timestamp`, `vscp.data`, `vscp.sizedata` | A VSCP event in the payload (JSON, XML or string form). `vscp.datetime` is the event's time in UTC (`2026-01-02T03:04:05Z`); `vscp.timestamp_ns` its Unix time stamp in nanoseconds (frame version 1); `vscp.timestamp` the relative time stamp in microseconds of the original frame format. |
 | `{{vscp.value}}`, `{{vscp.unit}}`, `{{vscp.sensorindex}}` | The value of a VSCP measurement event. |
 | `{{timestamp}}`, `{{timestamp_ms}}`, `{{isotime}}`, `{{date}}`, `{{time}}` | Now (UTC). |
 | `{{env.NAME}}` | An environment variable. |
@@ -515,7 +519,8 @@ Rewrite rules change topics and payloads without a plugin. Rules with `direction
 | payload | A template for the new payload. |
 | qos, retain | New QoS and retain flag (out: the QoS can only go down). |
 | drop | true: drop the message (in: QoS 1 and 2 publishers get "not authorized"). |
-| last | true: no rules after this one when it matches. |
+| last | true: no rules after this one when it matches. A rule with only `topic` and `last` keeps the messages it matches away from the rules after it. |
+| comment | Text for you; keys the broker does not know are ignored. |
 
 Both templates of a rule see the message as it was before that rule. The rules are reloaded with SIGHUP. They are not used for messages from the broker itself ($SYS) or that come in through the broker's own bridges.
 

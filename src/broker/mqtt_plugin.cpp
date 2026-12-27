@@ -157,7 +157,7 @@ fillClient(ClientBox &box, const ExtClient &ec)
   box.c.clean_start       = ec.cleanStart ? 1 : 0;
   box.c.websocket         = ec.websocket ? 1 : 0;
   box.c.bridge            = ec.bridge ? 1 : 0;
-  box.c.vscp_rights       = ec.user ? ec.user->rights : 0;
+  box.c.vscp_rights       = ec.rights;
   box.c.subscriptions     = (int) ec.subscriptions;
   box.c.internal          = &box;
 }

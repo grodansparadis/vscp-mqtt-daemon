@@ -1,0 +1,11 @@
+{
+  "broker": {
+    "enable": true,
+    "allow-anonymous": false,
+    "enable-control-api": true,
+    "listeners": [
+      { "type": "mqtt", "port": 1883 },
+      { "type": "ws", "port": 9001 }
+    ]
+  }
+}

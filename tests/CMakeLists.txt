@@ -13,7 +13,8 @@ add_executable(broker-tests
     test_broker.cpp
     test_server.cpp
     test_extensions.cpp
-    test_hooks.cpp)
+    test_hooks.cpp
+    test_examples.cpp)
 
 target_include_directories(broker-tests
     PRIVATE
@@ -75,6 +76,20 @@ if(NOT WIN32)
     if(MOSQUITTO_DYNSEC_PLUGIN)
         target_compile_definitions(broker-tests PRIVATE MOSQUITTO_DYNSEC_PLUGIN="${MOSQUITTO_DYNSEC_PLUGIN}")
     endif()
+endif()
+
+target_compile_definitions(broker-tests PRIVATE EXAMPLES_CONFIG_DIR="${CMAKE_SOURCE_DIR}/examples/broker/config")
+
+# The example plugins of examples/broker, loaded by test_examples.cpp
+add_subdirectory(${CMAKE_SOURCE_DIR}/examples/broker ${CMAKE_BINARY_DIR}/examples-broker)
+foreach(name ${MQTTVSCPD_EXAMPLE_PLUGINS})
+    add_dependencies(broker-tests ${name})
+    string(TOUPPER ${name} upper)
+    target_compile_definitions(broker-tests PRIVATE ${upper}_PATH="$<TARGET_FILE:${name}>")
+endforeach()
+if(MQTTVSCPD_EXAMPLE_MOSQUITTO)
+    add_dependencies(broker-tests example_mosquitto)
+    target_compile_definitions(broker-tests PRIVATE EXAMPLE_MOSQUITTO_PATH="$<TARGET_FILE:example_mosquitto>")
 endif()
 
 include(GoogleTest)

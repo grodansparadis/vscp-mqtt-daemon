@@ -49,6 +49,17 @@
 
 namespace vscpbroker {
 
+namespace {
+
+// A frame with a Unix time stamp in nanoseconds (frame version 1)
+bool
+nsFrame(const vscpEventEx *ex)
+{
+  return (ex->head & VSCP_HEADER16_FRAME_VERSION_MASK) == VSCP_HEADER16_FRAME_VERSION_UNIX_NS || ex->year == 0xffff;
+}
+
+} // namespace
+
 ///////////////////////////////////////////////////////////////////////////////
 // Variables
 //
@@ -205,6 +216,7 @@ Template::parseVar(const std::string &nameIn, TemplateVar &v)
     { "vscp.head", TemplateVar::VSCP_HEAD },
     { "vscp.obid", TemplateVar::VSCP_OBID },
     { "vscp.timestamp", TemplateVar::VSCP_TIMESTAMP },
+    { "vscp.timestamp_ns", TemplateVar::VSCP_TIMESTAMP_NS },
     { "vscp.datetime", TemplateVar::VSCP_DATETIME },
     { "vscp.data", TemplateVar::VSCP_DATA },
     { "vscp.sizedata", TemplateVar::VSCP_SIZEDATA },
@@ -715,25 +727,58 @@ MessageContext::value(const TemplateVar &v, std::string &out)
       const vscpEventEx *ex = vscp();
       return ex ? num(ex->obid) : false;
     }
+    // Events have either the original time block (date, time and a
+    // relative time stamp in microseconds) or, in frame version 1, a Unix
+    // time stamp in nanoseconds in the same bytes
     case TemplateVar::VSCP_TIMESTAMP: {
       const vscpEventEx *ex = vscp();
-      return ex ? num(ex->timestamp) : false;
+      if (!ex || nsFrame(ex)) {
+        return false;
+      }
+      return num(ex->timestamp);
+    }
+    case TemplateVar::VSCP_TIMESTAMP_NS: {
+      const vscpEventEx *ex = vscp();
+      if (!ex || !nsFrame(ex) || !ex->timestamp_ns) {
+        return false;
+      }
+      out += std::to_string((unsigned long long) ex->timestamp_ns);
+      return true;
     }
     case TemplateVar::VSCP_DATETIME: {
       const vscpEventEx *ex = vscp();
-      if (!ex || !ex->year) {
+      if (!ex) {
         return false;
       }
       char buf[40];
-      snprintf(buf,
-               sizeof(buf),
-               "%04d-%02d-%02dT%02d:%02d:%02dZ",
-               ex->year,
-               ex->month,
-               ex->day,
-               ex->hour,
-               ex->minute,
-               ex->second);
+      if (nsFrame(ex)) {
+        if (!ex->timestamp_ns) {
+          return false;
+        }
+        time_t t = (time_t) (ex->timestamp_ns / 1000000000ULL);
+        struct tm tmv;
+#ifdef WIN32
+        gmtime_s(&tmv, &t);
+#else
+        gmtime_r(&t, &tmv);
+#endif
+        strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+      }
+      else {
+        if (!ex->year || ex->month < 1 || ex->month > 12 || ex->day < 1 || ex->day > 31 || ex->hour > 23 ||
+            ex->minute > 59 || ex->second > 60) {
+          return false; // No date
+        }
+        snprintf(buf,
+                 sizeof(buf),
+                 "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                 ex->year,
+                 ex->month,
+                 ex->day,
+                 ex->hour,
+                 ex->minute,
+                 ex->second);
+      }
       out += buf;
       return true;
     }

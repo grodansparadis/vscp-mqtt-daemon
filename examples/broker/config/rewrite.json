@@ -1,0 +1,50 @@
+{
+  "broker": {
+    "enable": true,
+    "allow-anonymous": true,
+    "listeners": [ { "type": "mqtt", "port": 1883 } ],
+
+    "variables": { "site": "home", "building": "b1" },
+
+    "rewrite": [
+      { "comment": "1. Move old topics into the new tree",
+        "topic": "old/+/temperature",
+        "new-topic": "{{site}}/{{building}}/{{topic.1}}/temperature" },
+
+      { "comment": "2. Wrap raw values in JSON",
+        "topic": "sensor/+/raw",
+        "new-topic": "sensor/{{topic.1}}/value",
+        "payload": "{\"value\":{{payload}},\"from\":\"{{clientid|json}}\",\"time\":\"{{isotime}}\"}" },
+
+      { "comment": "3. Pick one value out of a JSON payload",
+        "topic": "json/+/full",
+        "new-topic": "json/{{topic.1}}/temperature",
+        "payload": "{{json.sensors.0.value}}" },
+
+      { "comment": "4. Sort VSCP events by GUID, class and type",
+        "topic": "vscp/#",
+        "new-topic": "{{site}}/vscp/{{vscp.guid}}/{{vscp.class}}/{{vscp.type}}" },
+
+      { "comment": "5. Nothing below protected/ is changed by the rules after this one",
+        "topic": "protected/#",
+        "last": true },
+
+      { "comment": "6. Drop debug messages from test clients",
+        "topic": "debug/#",
+        "clientid": "^test-",
+        "drop": true },
+
+      { "comment": "7. Status messages are never retained and at most QoS 1",
+        "topic": "+/status",
+        "retain": false,
+        "qos": 1 },
+
+      { "comment": "8. The pager gets alarms as short text, at QoS 0",
+        "direction": "out",
+        "topic": "alarm/#",
+        "username": "^pager$",
+        "payload": "ALARM {{topic.1|upper}}: {{payload}}",
+        "qos": 0 }
+    ]
+  }
+}

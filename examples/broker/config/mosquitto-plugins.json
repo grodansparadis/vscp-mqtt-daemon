@@ -1,0 +1,18 @@
+{
+  "broker": {
+    "enable": true,
+    "allow-anonymous": false,
+    "listeners": [ { "type": "mqtt", "port": 1883 } ],
+    "enable-control-api": true,
+
+    "plugins": [
+      { "type": "mosquitto",
+        "path": "/usr/lib/x86_64-linux-gnu/mosquitto_dynamic_security.so",
+        "options": { "config_file": "/var/lib/vscp/mqttvscpd/dynamic-security.json" } },
+
+      { "type": "mosquitto",
+        "path": "/usr/lib/vscp/broker/example_mosquitto.so",
+        "options": { "users": "alice:secret1,bob:secret2" } }
+    ]
+  }
+}

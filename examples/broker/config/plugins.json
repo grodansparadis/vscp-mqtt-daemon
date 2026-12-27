@@ -1,0 +1,37 @@
+{
+  "broker": {
+    "enable": true,
+    "allow-anonymous": false,
+    "listeners": [ { "type": "mqtt", "port": 1883 } ],
+    "variables": { "site": "home" },
+
+    "plugins": [
+      { "path": "/usr/lib/vscp/broker/example_auth.so",
+        "vscp-rights": "user",
+        "options": { "users": "alice:secret1,bob:secret2",
+                     "sensor-network": "192.168.1." } },
+
+      { "path": "/usr/lib/vscp/broker/example_presence.so",
+        "hooks": [ "connected", "disconnected" ],
+        "options": { "topic": "home/presence" } },
+
+      { "path": "/usr/lib/vscp/broker/example_subscribe.so",
+        "hooks": [ "subscribe", "unsubscribe" ],
+        "options": { "max-subscriptions": "20" } },
+
+      { "path": "/usr/lib/vscp/broker/example_message_in.so",
+        "hooks": [ "message_in", "tick" ] },
+
+      { "path": "/usr/lib/vscp/broker/example_message_out.so",
+        "hooks": [ "message_out" ] },
+
+      { "path": "/usr/lib/vscp/broker/example_tick_reload.so",
+        "hooks": [ "connected", "disconnected", "tick", "reload" ],
+        "options": { "interval": "30", "banned": "mallory" } },
+
+      { "path": "/usr/lib/vscp/broker/example_vscp.so",
+        "hooks": [ "message_in" ],
+        "options": { "prefix": "measurements" } }
+    ]
+  }
+}

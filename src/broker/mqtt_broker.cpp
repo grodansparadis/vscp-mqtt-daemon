@@ -402,6 +402,7 @@ Broker::extClient(const Connection *c, const std::string &clientId, const std::s
   ec.websocket       = c->listener && c->listener->websocket;
   ec.bridge          = c->isBridge;
   ec.user            = c->user.get();
+  ec.rights          = c->user ? c->user->rights : (c->connected ? authOf(c).anonymousRights() : 0);
   ec.subscriptions   = c->session ? c->session->subs.size() : 0;
   return ec;
 }
@@ -415,6 +416,7 @@ Broker::extClient(const Session *s) const
   ec.websocket       = s->conn && s->conn->listener && s->conn->listener->websocket;
   ec.bridge          = s->isBridge;
   ec.user            = s->user.get();
+  ec.rights          = s->user ? s->user->rights : authOf(s).anonymousRights();
   ec.subscriptions   = s->subs.size();
   return ec;
 }

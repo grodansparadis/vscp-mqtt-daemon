@@ -130,7 +130,8 @@ Rewriter::configure(const nlohmann::json &rules, std::string &error)
     }
     r.drop = j.value("drop", false);
     r.last = j.value("last", false);
-    if (!r.drop && !r.newTopic && !r.payload && !r.qos && !r.retain) {
+    // A rule with only "last" keeps the matching messages from the rules after it
+    if (!r.drop && !r.last && !r.newTopic && !r.payload && !r.qos && !r.retain) {
       error = "broker: the rewrite rule for " + r.filter + " changes nothing";
       return false;
     }

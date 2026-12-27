@@ -51,7 +51,7 @@ namespace vscpbroker {
     timestamp timestamp_ms isotime date time
     json.a.b.0   a value in a JSON payload
     vscp.class vscp.type vscp.guid vscp.nickname vscp.head vscp.obid
-    vscp.timestamp vscp.datetime vscp.data vscp.sizedata vscp.value
+    vscp.timestamp vscp.timestamp_ns vscp.datetime vscp.data vscp.sizedata vscp.value
     vscp.unit vscp.sensorindex   (a VSCP event payload, JSON or XML)
     env.NAME     an environment variable
     var.NAME or NAME   a variable from the configuration or a plugin
@@ -82,6 +82,7 @@ struct TemplateVar {
     VSCP_HEAD,
     VSCP_OBID,
     VSCP_TIMESTAMP,
+    VSCP_TIMESTAMP_NS,
     VSCP_DATETIME,
     VSCP_DATA,
     VSCP_SIZEDATA,

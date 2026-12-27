@@ -1,0 +1,21 @@
+{
+  "broker": {
+    "enable": true,
+    "listeners": [ { "type": "mqtt", "port": 1883 } ],
+
+    "bridges": [
+      { "name": "cloud",
+        "addresses": [ "primary.example.com:1883", "backup.example.com:1883" ],
+        "round-robin": false,
+        "primary-retry": 10,
+        "restart-timeout": 5,
+        "restart-timeout-max": 60,
+        "username": "home",
+        "password": "secret",
+        "topics": [
+          { "pattern": "vscp/#", "direction": "out", "qos": 1, "remote-prefix": "home/" },
+          { "pattern": "#", "direction": "in", "qos": 1, "local-prefix": "cloud/", "remote-prefix": "to-home/" }
+        ] }
+    ]
+  }
+}

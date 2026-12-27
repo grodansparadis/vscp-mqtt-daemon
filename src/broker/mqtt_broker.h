@@ -295,8 +295,8 @@ private:
   void handleDisconnect(Connection *c, const RawPacket &raw);
   void handleAuth(Connection *c, const RawPacket &raw);
   void continueConnect(Connection *c, ConnectPacket &pkt, const AuthResult &auth, const std::string &username, const Properties &authProps);
-  AuthManager &authOf(const Connection *c) { return (c->listener && c->listener->auth) ? *c->listener->auth : m_auth; }
-  AuthManager &authOf(const Session *s) { return s->auth ? *s->auth : m_auth; }
+  AuthManager &authOf(const Connection *c) const { return (c->listener && c->listener->auth) ? *c->listener->auth : m_auth; }
+  AuthManager &authOf(const Session *s) const { return s->auth ? *s->auth : m_auth; }
   /// The client as the extension hooks see it
   ExtClient extClient(const Connection *c, const std::string &clientId, const std::string &username) const;
   ExtClient extClient(const Session *s) const;

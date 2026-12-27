@@ -41,6 +41,7 @@ jobs:
             libcurl4-openssl-dev \
             libexpat1-dev \
             libmosquitto-dev \
+            mosquitto-dev \
             libgtest-dev \
             libsodium-dev \
             libsqlite3-dev \

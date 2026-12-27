@@ -70,6 +70,8 @@ const uint32_t RIGHTS_ADMIN          = 0xFFFFFFFF;
 const uint32_t RIGHTS_USER  = RIGHT_TCPIP | RIGHT_WEBSOCKET | RIGHT_WEB | RIGHT_SEND_EVENT | RIGHT_RCV_EVENT |
                              RIGHT_SEND_L1CTRL | RIGHT_SEND_L2CTRL;
 const uint32_t RIGHTS_DRIVER = RIGHTS_USER | RIGHT_SEND_HLO;
+static_assert(RIGHT_SHUTDOWN == 0x80000000 && RIGHT_SEND_HLO == 0x00080000 && RIGHT_TCPIP == 0x10,
+              "keep the VSCP_BROKER_RIGHT_* bits of vscp_broker_plugin.h the same");
 
 /// "admin/send-events/0x100" and so on, as the TCP/IP daemon reads them
 uint32_t

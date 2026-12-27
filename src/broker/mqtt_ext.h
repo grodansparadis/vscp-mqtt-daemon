@@ -126,6 +126,7 @@ struct ExtClient {
   bool websocket          = false;
   bool bridge             = false;   // A Mosquitto bridge (try_private)
   const BrokerUser *user  = nullptr; // After authentication
+  uint32_t rights         = 0;       // VSCP rights: the user's, or the anonymous rights (0 before authentication)
   size_t subscriptions    = 0;
   std::string *newUsername = nullptr; // Connecting: an extension may set the user name here
 };

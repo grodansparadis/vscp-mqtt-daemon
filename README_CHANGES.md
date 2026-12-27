@@ -12,6 +12,10 @@ tagged, rename **Unreleased** to the version and date, and start a new
 - Broker: `rewrite` rules that change topics and payloads with templates, or drop messages, for messages in or (per receiver) out, without a plugin
 - Broker: Mosquitto plugins (interface version 5, Linux and macOS) with `"type": "mosquitto"`, such as Mosquitto's own dynamic security plugin: basic and extended authentication, ACL checks, PSK keys, $CONTROL topics, message changes, tick, disconnect and reload events
 - Broker: Mosquitto's `$CONTROL/broker/v1` (`listPlugins`, `listListeners`) with `enable-control-api`, and `{"error":"endpoint not available"}` for other `$CONTROL` topics
+- Broker: example plugins for each hook (`examples/broker/plugins`), example configurations (`examples/broker/config`) and docs/internal_mqtt_broker_examples.md, all built and checked by the tests
+- Broker: `vscp_rights` of plugins' clients is the anonymous rights for anonymous clients (was 0), and `VSCP_BROKER_RIGHT_*` constants are in `vscp_broker_plugin.h`
+- Broker: templates handle VSCP events with a nanosecond time stamp (frame version 1): `{{vscp.datetime}}` is right for them and `{{vscp.timestamp_ns}}` is new
+- Broker: a rewrite rule with only `last` keeps messages away from the rules after it
 - Broker: without `round-robin`, a bridge on another address checks the first address every `primary-retry` seconds (5) and moves back to it when it answers, as Mosquitto does
 
 ## v26.12.159 - 2026-12-26
