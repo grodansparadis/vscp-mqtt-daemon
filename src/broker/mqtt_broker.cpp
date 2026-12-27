@@ -210,6 +210,7 @@ Broker::connectionOpened(ClientLink *link, ListenerSettings *listener)
   Connection *c = new Connection;
   c->link       = link;
   c->listener   = listener;
+  c->address    = link->remoteAddress();
   c->decoder.setMaxPacketSize(m_settings.maxPacketSize ? m_settings.maxPacketSize : PROTOCOL_MAX_PACKET);
   c->openedAt     = nowMs();
   c->lastReceived = c->openedAt;
@@ -385,6 +386,40 @@ Broker::handlePacket(Connection *c, const RawPacket &raw)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// Extension hooks
+//
+
+namespace {
+const std::string g_empty;
+} // namespace
+
+ExtClient
+Broker::extClient(const Connection *c, const std::string &clientId, const std::string &username) const
+{
+  ExtClient ec(clientId, username, c->address, c->listener ? c->listener->name : g_empty);
+  ec.protocolVersion = c->version;
+  ec.keepAlive       = c->keepAlive;
+  ec.websocket       = c->listener && c->listener->websocket;
+  ec.bridge          = c->isBridge;
+  ec.user            = c->user.get();
+  ec.subscriptions   = c->session ? c->session->subs.size() : 0;
+  return ec;
+}
+
+ExtClient
+Broker::extClient(const Session *s) const
+{
+  ExtClient ec(s->clientId, s->username, s->conn ? s->conn->address : g_empty, s->listenerName);
+  ec.protocolVersion = s->version;
+  ec.keepAlive       = s->conn ? s->conn->keepAlive : 0;
+  ec.websocket       = s->conn && s->conn->listener && s->conn->listener->websocket;
+  ec.bridge          = s->isBridge;
+  ec.user            = s->user.get();
+  ec.subscriptions   = s->subs.size();
+  return ec;
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // CONNECT
 //
 
@@ -416,6 +451,35 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
   // Connection limit
   if (m_settings.maxConnections >= 0 && (int) m_stats.clientsConnected >= m_settings.maxConnections) {
     sendConnackError(c, v, v == MQTT_V5 ? RC_SERVER_BUSY : RC_SERVER_UNAVAILABLE, "Too many connections");
+    return;
+  }
+
+  // Extensions may refuse the client or change its user name
+  if (authOf(c).hasHook(HOOK_CONNECTING)) {
+    std::string newUsername;
+    std::string username = pkt.username.value_or("");
+    ExtClient ec         = extClient(c, pkt.clientId, username);
+    ec.cleanStart        = pkt.cleanStart;
+    ec.keepAlive         = pkt.keepAlive;
+    ec.protocolVersion   = pkt.version;
+    ec.newUsername       = &newUsername;
+    if (authOf(c).connecting(ec) == EXT_DENY) {
+      m_stats.authFailures++;
+      sendConnackError(c, v, RC_NOT_AUTHORIZED, "Refused by an extension");
+      return;
+    }
+    if (!newUsername.empty()) {
+      pkt.username = newUsername;
+    }
+  }
+
+  // MQTT 5 enhanced authentication with an extension's method
+  if (pkt.props.authMethod && *pkt.props.authMethod != SCRAM_SHA_512 &&
+      authOf(c).hasHook(HOOK_EXT_AUTH) && !(c->listener && c->listener->useIdentityAsUsername)) {
+    c->pendingConnect = pkt;
+    c->authMethod     = *pkt.props.authMethod;
+    c->extAuth        = true;
+    extendedAuthStep(c, true, c->authMethod, pkt.props.authData.value_or(""));
     return;
   }
 
@@ -651,7 +715,11 @@ Broker::continueConnect(Connection *c,
                 c->link->remoteAddress(),
                 v == MQTT_V5 ? "5" : (v == MQTT_V311 ? "3.1.1" : "3.1"),
                 c->username);
-  authOf(c).clientEvent(EXT_EVENT_CONNECTED, pkt.clientId, c->username);
+  if (authOf(c).hasHook(HOOK_CONNECTED)) {
+    ExtClient ec  = extClient(c, pkt.clientId, c->username);
+    ec.cleanStart = pkt.cleanStart;
+    authOf(c).connected(ec);
+  }
 
   // A resumed session: resend what was not acknowledged, then the queue
   if (sessionPresent) {
@@ -763,8 +831,7 @@ Broker::handlePublish(Connection *c, const RawPacket &raw)
 
   if (!authOf(c).aclCheck(c->user, c->username, c->clientId, topic, ACL_WRITE) ||
       (m_settings.checkVscpRights &&
-       !AuthManager::vscpPublishAllowed(c->user.get(), authOf(c).anonymousRights(), pkt.payload)) ||
-      !authOf(c).messageAllowed(c->clientId, c->username, topic, pkt.payload, pkt.qos, pkt.retain)) {
+       !AuthManager::vscpPublishAllowed(c->user.get(), authOf(c).anonymousRights(), pkt.payload))) {
     spdlog::debug("MQTT broker: {} may not publish to {}", c->clientId, topic);
     m_stats.publishDropped++;
     ack(RC_NOT_AUTHORIZED);
@@ -786,13 +853,34 @@ Broker::handlePublish(Connection *c, const RawPacket &raw)
   }
   m->originClientId = c->clientId;
 
-  if (m->retain) {
-    storeRetained(m);
+  // Extensions may change the message or drop it
+  MessagePtr routed = m;
+  if (authOf(c).hasHook(HOOK_MESSAGE_IN)) {
+    ExtMessage em(*m);
+    if (!authOf(c).messageIn(extClient(c, c->clientId, c->username), em)) {
+      spdlog::debug("MQTT broker: a message from {} to {} was dropped by an extension", c->clientId, topic);
+      m_stats.publishDropped++;
+      ack(RC_NOT_AUTHORIZED);
+      return;
+    }
+    if (em.modified()) {
+      if (em.topic().empty() || !isValidTopicName(em.topic())) {
+        spdlog::warn("MQTT broker: an extension gave the invalid topic '{}', message dropped", em.topic());
+        m_stats.publishDropped++;
+        ack(RC_TOPIC_NAME_INVALID);
+        return;
+      }
+      routed = em.changed();
+    }
+  }
+
+  if (routed->retain) {
+    storeRetained(routed);
   }
   if (pkt.qos == 2) {
     c->session->awaitingRel.insert(pkt.packetId);
   }
-  size_t receivers = route(m);
+  size_t receivers = route(routed);
   ack(receivers ? RC_SUCCESS : RC_NO_MATCHING_SUBSCRIBERS);
 }
 
@@ -804,6 +892,19 @@ Broker::publish(const Message &msg)
     storeRetained(m);
   }
   route(m);
+}
+
+bool
+Broker::publishToClient(const std::string &clientId, const Message &msg)
+{
+  auto it = m_sessions.find(clientId);
+  if (it == m_sessions.end()) {
+    return false;
+  }
+  auto m    = std::make_shared<Message>(msg);
+  m->retain = false;
+  deliverTo(it->second.get(), m, m->qos, false, {});
+  return true;
 }
 
 void
@@ -931,16 +1032,34 @@ Broker::clientTopic(const Session *s, const std::string &topic) const
 }
 
 void
-Broker::deliverTo(Session *s, const MessagePtr &msg, uint8_t qos, bool retain, const std::vector<uint32_t> &subIds)
+Broker::deliverTo(Session *s, const MessagePtr &original, uint8_t qos, bool retain, const std::vector<uint32_t> &subIds)
 {
-  if (!s->mountPoint.empty() && msg->topic.compare(0, s->mountPoint.size(), s->mountPoint) != 0) {
+  if (!s->mountPoint.empty() && original->topic.compare(0, s->mountPoint.size(), s->mountPoint) != 0) {
     return;
   }
-  if (msg->expiresAt && msg->expiresAt <= nowWall()) {
+  if (original->expiresAt && original->expiresAt <= nowWall()) {
     return;
   }
-  if (!readAllowed(s, msg->topic, msg->payload)) {
+  if (!readAllowed(s, original->topic, original->payload)) {
     return;
+  }
+  // Extensions may change the message for this client, or drop it
+  MessagePtr msg = original;
+  if (authOf(s).hasHook(HOOK_MESSAGE_OUT)) {
+    ExtMessage em(*original);
+    if (!authOf(s).messageOut(extClient(s), em)) {
+      return;
+    }
+    if (em.modified()) {
+      if (em.topic().empty() || !isValidTopicName(em.topic()) ||
+          (!s->mountPoint.empty() && em.topic().compare(0, s->mountPoint.size(), s->mountPoint) != 0)) {
+        spdlog::warn("MQTT broker: an extension gave the invalid topic '{}' for {}", em.topic(), s->clientId);
+        return;
+      }
+      qos    = std::min(qos, em.qos());
+      retain = retain && em.retain();
+      msg    = em.changed();
+    }
   }
   if (qos > m_settings.maxQos) {
     qos = m_settings.maxQos;
@@ -1212,7 +1331,8 @@ Broker::handleSubscribe(Connection *c, const RawPacket &raw)
       continue;
     }
     filter = s->mountPoint + filter;
-    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, filter, ACL_SUBSCRIBE)) {
+    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, filter, ACL_SUBSCRIBE) ||
+        !authOf(c).subscribeAllowed(extClient(c, c->clientId, c->username), filter, req.qos)) {
       codes.push_back(v == MQTT_V5 ? RC_NOT_AUTHORIZED : 0x80);
       continue;
     }
@@ -1287,7 +1407,8 @@ Broker::handleUnsubscribe(Connection *c, const RawPacket &raw)
     bool isShared = parseSharedSubscription(f, group, filter, valid);
     std::string full =
       isShared ? ("$share/" + group + "/" + s->mountPoint + filter) : (s->mountPoint + f);
-    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, isShared ? full : (s->mountPoint + f), ACL_UNSUBSCRIBE)) {
+    if (!authOf(c).aclCheck(c->user, c->username, c->clientId, isShared ? full : (s->mountPoint + f), ACL_UNSUBSCRIBE) ||
+        !authOf(c).unsubscribeAllowed(extClient(c, c->clientId, c->username), isShared ? full : (s->mountPoint + f))) {
       codes.push_back(c->version == MQTT_V5 ? RC_NOT_AUTHORIZED : RC_SUCCESS);
       continue;
     }
@@ -1352,7 +1473,13 @@ Broker::endConnection(Connection *c, bool publishWillNow)
     }
   }
   c->session = nullptr;
-  authOf(s).clientEvent(EXT_EVENT_DISCONNECTED, s->clientId, s->username);
+  if (authOf(s).hasHook(HOOK_DISCONNECT)) {
+    ExtClient ec(s->clientId, s->username, c->address, s->listenerName);
+    ec.protocolVersion = s->version;
+    ec.user            = s->user.get();
+    ec.subscriptions   = s->subs.size();
+    authOf(s).disconnected(ec, publishWillNow ? EXT_DISCONNECT_LOST : EXT_DISCONNECT_NORMAL);
+  }
   if (publishWillNow && c->will) {
     Message w;
     uint32_t delay = 0;
@@ -1473,6 +1600,36 @@ Broker::handleAuth(Connection *c, const RawPacket &raw)
   }
   std::string method = pkt.props.authMethod.value_or("");
 
+  // An extension's method: the extension does each step
+  if (c->extAuth) {
+    if (method != c->authMethod) {
+      if (c->pendingConnect) {
+        c->pendingConnect.reset();
+        sendConnackError(c, MQTT_V5, RC_PROTOCOL_ERROR, "AUTH with another method than CONNECT");
+      }
+      else {
+        protocolClose(c, RC_PROTOCOL_ERROR, "AUTH with another method than CONNECT");
+      }
+      return;
+    }
+    if (pkt.reason == RC_CONTINUE_AUTHENTICATION && (c->pendingConnect || c->reauthenticating)) {
+      extendedAuthStep(c, false, method, pkt.props.authData.value_or(""));
+      return;
+    }
+    if (pkt.reason == RC_REAUTHENTICATE && !c->pendingConnect && !c->reauthenticating) {
+      extendedAuthStep(c, true, method, pkt.props.authData.value_or(""));
+      return;
+    }
+    if (c->pendingConnect) {
+      c->pendingConnect.reset();
+      sendConnackError(c, MQTT_V5, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+    }
+    else {
+      protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
+    }
+    return;
+  }
+
   // The client's second message during CONNECT
   if (c->pendingConnect) {
     ConnectPacket connect = *c->pendingConnect;
@@ -1565,6 +1722,70 @@ Broker::handleAuth(Connection *c, const RawPacket &raw)
   protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
 }
 
+void
+Broker::extendedAuthStep(Connection *c, bool start, const std::string &method, const std::string &dataIn)
+{
+  bool connecting      = c->pendingConnect.has_value();
+  std::string clientId = connecting ? c->pendingConnect->clientId : c->clientId;
+  std::string username = connecting ? c->pendingConnect->username.value_or("") : c->username;
+  ExtClient ec         = extClient(c, clientId, username);
+  std::string dataOut;
+  BrokerUserPtr user;
+  ExtAuthResult r = authOf(c).extendedAuth(start, ec, method, dataIn, dataOut, user);
+  Properties props;
+  props.authMethod = method;
+  if (!dataOut.empty()) {
+    props.authData = dataOut;
+  }
+  if (r == EXT_AUTH_CONTINUE) {
+    if (!connecting) {
+      c->reauthenticating = true;
+    }
+    write(c, encodeAuth(RC_CONTINUE_AUTHENTICATION, props));
+    return;
+  }
+  if (r == EXT_AUTH_SUCCESS) {
+    AuthResult auth;
+    if (user) {
+      auth = authOf(c).authorizeUser(user, c->address);
+    }
+    else {
+      auth.ok = true; // An anonymous client: the anonymous rights
+    }
+    if (!auth.ok) {
+      r = EXT_AUTH_FAIL;
+    }
+    else if (connecting) {
+      ConnectPacket pkt = *c->pendingConnect;
+      c->pendingConnect.reset();
+      continueConnect(c, pkt, auth, user ? user->name : username, props);
+      return;
+    }
+    else {
+      c->reauthenticating = false;
+      c->user             = auth.user;
+      if (c->session) {
+        c->session->user = auth.user;
+      }
+      write(c, encodeAuth(RC_SUCCESS, props));
+      spdlog::debug("MQTT broker: client {} re-authenticated ({})", c->clientId, method);
+      return;
+    }
+  }
+  m_stats.authFailures++;
+  uint8_t reason   = r == EXT_AUTH_NOT_SUPPORTED ? (uint8_t) RC_BAD_AUTHENTICATION_METHOD : (uint8_t) RC_NOT_AUTHORIZED;
+  std::string text = r == EXT_AUTH_NOT_SUPPORTED ? "Authentication method " + method + " is not supported"
+                                                 : "Authentication failed (" + method + ")";
+  if (connecting) {
+    c->pendingConnect.reset();
+    sendConnackError(c, MQTT_V5, reason, text);
+  }
+  else {
+    c->reauthenticating = false;
+    protocolClose(c, reason, text);
+  }
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // User changes
 //
@@ -1581,11 +1802,12 @@ Broker::refreshUsers(void)
     std::string why;
     BrokerUserPtr user;
     if (c->username.empty()) {
-      if (!c->user && !am.allowAnonymous() && am.extensions().empty()) {
+      if (!c->user && !am.allowAnonymous() && am.extensions()->empty()) {
         why = "Anonymous clients are no longer allowed";
       }
     }
-    else if (c->user && (c->user->source == "plugin" || c->user->source == "dynamic-security")) {
+    else if (c->user && (c->user->source == "plugin" || c->user->source == "dynamic-security" ||
+                         c->user->source.compare(0, 17, "mosquitto-plugin:") == 0)) {
       continue; // The extension keeps its own users
     }
     else if (!(user = am.findUser(c->username))) {
@@ -1630,6 +1852,19 @@ Broker::disconnectUser(const std::string &username, uint8_t reason)
   size_t n = 0;
   for (auto c : m_connections) {
     if (c->connected && !c->closing && c->username == username) {
+      protocolClose(c, reason, "Disconnected by the administrator");
+      n++;
+    }
+  }
+  return n;
+}
+
+size_t
+Broker::disconnectClient(const std::string &clientId, uint8_t reason)
+{
+  size_t n = 0;
+  for (auto c : m_connections) {
+    if (c->connected && !c->closing && (clientId.empty() || c->clientId == clientId)) {
       protocolClose(c, reason, "Disconnected by the administrator");
       n++;
     }

@@ -352,7 +352,7 @@ def extras():
             with open(pwfile, "w") as f:
                 f.write("sensor:" + alice_hash + "\n")
             c.proc.send_signal(signal.SIGHUP)
-            check("reload logged", wait_until(lambda: "users and ACLs reloaded" in c.log(), 5), c.log()[-500:])
+            check("reload logged", wait_until(lambda: "rewrite rules reloaded" in c.log(), 5), c.log()[-500:])
             check("daemon still running after SIGHUP", c.proc.poll() is None)
             check("connected client of a removed user disconnected", wait_until(lambda: s.poll() is not None, 6))
             if s.poll() is None:
@@ -386,6 +386,93 @@ def extras():
     finally:
         d.stop()
     check("waiting daemon stops on SIGTERM", d.proc is None)
+
+MOSQ_DYNSEC_PATHS = ["/usr/lib/x86_64-linux-gnu/mosquitto_dynamic_security.so",
+                     "/usr/lib/aarch64-linux-gnu/mosquitto_dynamic_security.so",
+                     "/usr/lib/arm-linux-gnueabihf/mosquitto_dynamic_security.so",
+                     "/usr/lib/mosquitto_dynamic_security.so",
+                     "/opt/homebrew/lib/mosquitto_dynamic_security.so",
+                     "/usr/local/lib/mosquitto_dynamic_security.so"]
+
+
+def hooks_and_plugins():
+    """Rewrite rules with variables, $CONTROL/broker/v1, and Mosquitto's own dynamic security plugin."""
+    p_f = free_port()
+    fdir = os.path.join(WORK, "f-files")
+    os.makedirs(fdir, exist_ok=True)
+    broker = {
+        "enable": True,
+        "allow-anonymous": False,
+        "enable-control-api": True,
+        "variables": {"site": "lab"},
+        "rewrite": [{"topic": "raw/+", "new-topic": "{{site}}/{{topic.1}}",
+                     "payload": "{\"from\":\"{{clientid}}\",\"v\":{{{payload}}}}"}],
+        "listeners": [{"type": "mqtt", "address": "127.0.0.1", "port": p_f}]
+    }
+    plugin = next((x for x in MOSQ_DYNSEC_PATHS if os.path.exists(x)), None)
+    if os.name != "nt" and plugin and shutil.which("mosquitto_ctrl"):
+        dsfile = os.path.join(fdir, "dynsec.json")
+        if os.path.exists(dsfile):
+            os.remove(dsfile)
+        rc, out, err = run(["mosquitto_ctrl", "dynsec", "init", dsfile, "mosqadmin", "mosqpw"])
+        check("mosquitto_ctrl dynsec init", rc == 0, out + err)
+        broker["plugins"] = [{"type": "mosquitto", "path": plugin, "options": {"config_file": dsfile}}]
+    else:
+        plugin = None
+        print("  skip Mosquitto's dynamic security plugin (not installed)")
+    f = Daemon("f", broker)
+    print("Daemon F: rewrite rules, control API, Mosquitto plugin")
+    if not f.start(p_f):
+        check("daemon F started", False)
+        return
+    try:
+        F = ["-h", "127.0.0.1", "-p", str(p_f)]
+        ADMIN = F + ["-u", "admin", "-P", "secret"]
+
+        s = sub_start(ADMIN + ["-t", "lab/#", "-C", "1", "-W", "5", "-v"])
+        run(["mosquitto_pub"] + ADMIN + ["-i", "pub-f", "-t", "raw/t1", "-m", "21.5"])
+        out, _ = sub_end(s)
+        check("rewrite rule with a variable and templates", out.strip() == 'lab/t1 {"from":"pub-f","v":21.5}', out)
+
+        s = sub_start(ADMIN + ["-t", "$CONTROL/broker/v1/response", "-C", "1", "-W", "5"])
+        run(["mosquitto_pub"] + ADMIN + ["-t", "$CONTROL/broker/v1",
+                                         "-m", '{"commands":[{"command":"listPlugins"},{"command":"listListeners"}]}'])
+        out, _ = sub_end(s)
+        try:
+            r = json.loads(out)
+            names = [x["name"] for x in r["responses"][0]["data"]["plugins"]]
+            ports = [x["port"] for x in r["responses"][1]["data"]["listeners"]]
+            check("$CONTROL/broker/v1 listPlugins", "rewrite" in names and (not plugin or plugin in names), out)
+            check("$CONTROL/broker/v1 listListeners", p_f in ports, out)
+        except (ValueError, KeyError, IndexError):
+            check("$CONTROL/broker/v1 answers", False, out)
+
+        s = sub_start(ADMIN + ["-t", "$CONTROL/nothing/v1/response", "-C", "1", "-W", "5"])
+        run(["mosquitto_pub"] + ADMIN + ["-t", "$CONTROL/nothing/v1", "-m", "{}"])
+        out, _ = sub_end(s)
+        check("unknown $CONTROL endpoint answered", "endpoint not available" in out, out)
+
+        if plugin:
+            CTRL = ["mosquitto_ctrl", "-h", "127.0.0.1", "-p", str(p_f), "-u", "mosqadmin", "-P", "mosqpw", "dynsec"]
+            rc, out, err = run(CTRL + ["createClient", "dave", "-p", "davepw"])
+            check("Mosquitto plugin: mosquitto_ctrl createClient", rc == 0, out + err)
+            run(CTRL + ["createRole", "daves"])
+            run(CTRL + ["addRoleACL", "daves", "publishClientSend", "dave/#", "allow"])
+            run(CTRL + ["addClientRole", "dave", "daves"])
+            rc, out, err = run(CTRL + ["listClients"])
+            check("Mosquitto plugin: listClients", "dave" in out and "mosqadmin" in out, out + err)
+            DAVE = F + ["-u", "dave", "-P", "davepw"]
+            s = sub_start(ADMIN + ["-t", "dave/#", "-t", "else/#", "-W", "4", "-v"])
+            run(["mosquitto_pub"] + DAVE + ["-t", "dave/x", "-m", "mine"])
+            run(["mosquitto_pub"] + DAVE + ["-t", "else/x", "-m", "no"])
+            out, _ = sub_end(s)
+            check("Mosquitto plugin: client login and role ACL", out.strip() == "dave/x mine", out)
+            rc, _, err = run(["mosquitto_pub"] + F + ["-u", "dave", "-P", "wrong", "-t", "dave/x", "-m", "x"])
+            check("Mosquitto plugin: wrong password refused", rc != 0, err)
+            rc, _, err = run(["mosquitto_pub"] + ADMIN + ["-t", "x", "-m", "x"])
+            check("Mosquitto plugin: daemon users still work", rc == 0, err)
+    finally:
+        f.stop()
 
 
 def main():
@@ -634,6 +721,7 @@ def main():
             a.stop()
 
     extras()
+    hooks_and_plugins()
 
     print("\n%d passed, %d failed" % (passes, len(failures)))
     if failures:

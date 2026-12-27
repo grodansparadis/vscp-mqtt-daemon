@@ -445,7 +445,7 @@ parseAclAccess(const std::string &str, uint8_t &access)
 // AuthManager
 //
 
-AuthManager::AuthManager() {}
+AuthManager::AuthManager() : m_ext(std::make_shared<const std::vector<AuthExtensionPtr>>()) {}
 
 void
 AuthManager::clear(void)
@@ -693,19 +693,18 @@ AuthManager::authenticate(const std::optional<std::string> &username,
   std::string name = certUser.empty() ? username.value_or("") : certUser;
 
   BrokerUserPtr user;
-  std::vector<AuthExtensionPtr> ext;
+  ExtensionList ext = extensions();
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_users.find(name);
     if (it != m_users.end()) {
       user = it->second;
     }
-    ext = m_ext;
   }
 
   // Extensions first (not for the daemon's own user)
   if (!(user && user->loopbackOnly)) {
-    for (auto const &e : ext) {
+    for (auto const &e : *ext) {
       BrokerUserPtr extUser;
       ExtDecision d = e->authenticate(clientId, name, certUser.empty() ? password : std::nullopt, remoteAddress, extUser);
       if (d == EXT_DENY) {
@@ -812,17 +811,16 @@ AuthManager::scramCredentials(const std::string &username,
                               std::string &saltedPassword,
                               BrokerUserPtr &user) const
 {
-  std::vector<AuthExtensionPtr> ext;
+  ExtensionList ext = extensions();
   BrokerUserPtr builtIn;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
-    ext     = m_ext;
     auto it = m_users.find(username);
     if (it != m_users.end()) {
       builtIn = it->second;
     }
   }
-  for (auto const &e : ext) {
+  for (auto const &e : *ext) {
     if (e->scramCredentials(username, salt, iterations, saltedPassword, user)) {
       return true;
     }
@@ -844,43 +842,140 @@ AuthManager::scramCredentials(const std::string &username,
 void
 AuthManager::setExtensions(const std::vector<AuthExtensionPtr> &ext)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  m_ext = ext;
+  unsigned hooks = 0;
+  for (auto const &e : ext) {
+    hooks |= e->hooks();
+  }
+  std::atomic_store(&m_ext, std::make_shared<const std::vector<AuthExtensionPtr>>(ext));
+  m_hooks.store(hooks);
 }
 
-std::vector<AuthExtensionPtr>
+ExtensionList
 AuthManager::extensions(void) const
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  return m_ext;
+  return std::atomic_load(&m_ext);
+}
+
+ExtDecision
+AuthManager::connecting(ExtClient &client) const
+{
+  if (!hasHook(HOOK_CONNECTING)) {
+    return EXT_DEFER;
+  }
+  for (auto const &e : *extensions()) {
+    if ((e->hooks() & HOOK_CONNECTING) && e->connecting(client) == EXT_DENY) {
+      return EXT_DENY;
+    }
+  }
+  return EXT_DEFER;
+}
+
+void
+AuthManager::connected(const ExtClient &client) const
+{
+  if (!hasHook(HOOK_CONNECTED)) {
+    return;
+  }
+  for (auto const &e : *extensions()) {
+    if (e->hooks() & HOOK_CONNECTED) {
+      e->connected(client);
+    }
+  }
+}
+
+void
+AuthManager::disconnected(const ExtClient &client, int reason) const
+{
+  if (!hasHook(HOOK_DISCONNECT)) {
+    return;
+  }
+  for (auto const &e : *extensions()) {
+    if (e->hooks() & HOOK_DISCONNECT) {
+      e->disconnected(client, reason);
+    }
+  }
 }
 
 bool
-AuthManager::messageAllowed(const std::string &clientId,
-                            const std::string &username,
-                            const std::string &topic,
-                            const std::string &payload,
-                            uint8_t qos,
-                            bool retain) const
+AuthManager::subscribeAllowed(const ExtClient &client, const std::string &filter, uint8_t qos) const
 {
-  for (auto const &e : extensions()) {
-    ExtDecision d = e->message(clientId, username, topic, payload, qos, retain);
-    if (d == EXT_DENY) {
+  if (!hasHook(HOOK_SUBSCRIBE)) {
+    return true;
+  }
+  for (auto const &e : *extensions()) {
+    if ((e->hooks() & HOOK_SUBSCRIBE) && e->subscribe(client, filter, qos) == EXT_DENY) {
       return false;
-    }
-    if (d == EXT_ALLOW) {
-      return true;
     }
   }
   return true;
 }
 
-void
-AuthManager::clientEvent(int event, const std::string &clientId, const std::string &username) const
+bool
+AuthManager::unsubscribeAllowed(const ExtClient &client, const std::string &filter) const
 {
-  for (auto const &e : extensions()) {
-    e->clientEvent(event, clientId, username);
+  if (!hasHook(HOOK_UNSUBSCRIBE)) {
+    return true;
   }
+  for (auto const &e : *extensions()) {
+    if ((e->hooks() & HOOK_UNSUBSCRIBE) && e->unsubscribe(client, filter) == EXT_DENY) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+AuthManager::messageIn(const ExtClient &client, ExtMessage &msg) const
+{
+  if (!hasHook(HOOK_MESSAGE_IN)) {
+    return true;
+  }
+  for (auto const &e : *extensions()) {
+    if ((e->hooks() & HOOK_MESSAGE_IN) && e->messageIn(client, msg) == EXT_DENY) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+AuthManager::messageOut(const ExtClient &receiver, ExtMessage &msg) const
+{
+  if (!hasHook(HOOK_MESSAGE_OUT)) {
+    return true;
+  }
+  for (auto const &e : *extensions()) {
+    if ((e->hooks() & HOOK_MESSAGE_OUT) && e->messageOut(receiver, msg) == EXT_DENY) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ExtAuthResult
+AuthManager::extendedAuth(bool start,
+                          const ExtClient &client,
+                          const std::string &method,
+                          const std::string &dataIn,
+                          std::string &dataOut,
+                          BrokerUserPtr &user) const
+{
+  if (!hasHook(HOOK_EXT_AUTH)) {
+    return EXT_AUTH_NOT_SUPPORTED;
+  }
+  for (auto const &e : *extensions()) {
+    if (!(e->hooks() & HOOK_EXT_AUTH)) {
+      continue;
+    }
+    ExtAuthResult r = e->extendedAuth(start, client, method, dataIn, dataOut, user);
+    if (r != EXT_AUTH_NOT_SUPPORTED) {
+      if (r == EXT_AUTH_SUCCESS && !user && !client.username.empty()) {
+        user = makeExtensionUser(client.username, RIGHTS_USER, "plugin");
+      }
+      return r;
+    }
+  }
+  return EXT_AUTH_NOT_SUPPORTED;
 }
 
 bool
@@ -920,8 +1015,15 @@ AuthManager::loadPskFile(const std::string &path, std::string &error)
 }
 
 bool
-AuthManager::pskKey(const std::string &identity, std::string &key) const
+AuthManager::pskKey(const std::string &identity, std::string &key, const std::string &hint) const
 {
+  if (hasHook(HOOK_PSK)) {
+    for (auto const &e : *extensions()) {
+      if ((e->hooks() & HOOK_PSK) && e->pskKey(hint, identity, key)) {
+        return true;
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(m_mutex);
   auto it = m_psk.find(identity);
   if (it == m_psk.end()) {
@@ -974,7 +1076,7 @@ AuthManager::aclCheck(const BrokerUserPtr &user,
   }
 
   // Extensions (plugins, dynamic security) first
-  for (auto const &e : extensions()) {
+  for (auto const &e : *extensions()) {
     ExtDecision d = e->aclCheck(user.get(), username, clientId, topic, access);
     if (d == EXT_ALLOW) {
       return true;

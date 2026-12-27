@@ -244,7 +244,8 @@ pskServerCallback(SSL *ssl, const char *identity, unsigned char *psk, unsigned i
   SSL_CTX *ctx  = SSL_get_SSL_CTX(ssl);
   auto *auth    = ctx ? static_cast<AuthManager *>(SSL_CTX_get_app_data(ctx)) : nullptr;
   std::string key;
-  if (!auth || !identity || !auth->pskKey(identity, key) || key.size() > maxLen) {
+  const char *hint = SSL_get_psk_identity_hint(ssl); // For plugins (MOSQ_EVT_PSK_KEY)
+  if (!auth || !identity || !auth->pskKey(identity, key, hint ? hint : "") || key.size() > maxLen) {
     spdlog::info("MQTT broker: unknown TLS-PSK identity {}", identity ? identity : "");
     return 0;
   }

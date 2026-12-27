@@ -63,7 +63,9 @@ struct BridgeConfig {
   enum StartType { START_AUTOMATIC, START_LAZY, START_ONCE };
   std::string name;
   std::vector<BridgeAddress> addresses; // Tried in turn
-  bool roundRobin         = false;  // false: back to the first address after a lost connection
+  bool roundRobin         = false;  // false: back to the first address after a lost connection, and
+                                    // while on another address, check the first every primaryRetry seconds
+  uint32_t primaryRetry   = 5;      // Seconds (0: do not check)
   StartType startType     = START_AUTOMATIC;
   uint32_t threshold      = 10;     // Lazy: connect when this many messages wait
   uint32_t idleTimeout    = 60;     // Lazy: disconnect after this many seconds without messages
@@ -113,6 +115,9 @@ private:
   bool shouldConnect(int64_t now);
   void sendQueued(void);
   void notify(bool up);
+  /// Without round robin, on another address: is the first address back?
+  void checkPrimary(int64_t now);
+  void closeProbe(void);
 
   Broker &m_broker;
   BridgeConfig m_cfg;
@@ -129,6 +134,9 @@ private:
   uint32_t m_backoff      = 0;
   int64_t m_nextAttempt   = 0;      // ms
   std::atomic<int64_t> m_lastActivity{ 0 }; // ms, for the lazy idle timeout
+  intptr_t m_probeSock    = -1;     // Connect test of the first address
+  int64_t m_probeStarted  = 0;      // ms
+  int64_t m_nextProbe     = 0;      // ms
 
   struct Out {
     std::string topic;

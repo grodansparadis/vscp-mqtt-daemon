@@ -35,10 +35,13 @@
 
 #include "mqtt_service.h"
 #include "mqtt_plugin.h"
+#include "mqtt_mosquitto_plugin.h"
+#include "mqtt_template.h"
 
 #include <openssl/rand.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 
@@ -287,6 +290,27 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
       return false;
     }
   }
+  // Variables for templates, rewrite rules, the broker control API
+  m_variables.clear();
+  if (b.contains("variables")) {
+    if (!b["variables"].is_object()) {
+      error = "broker: 'variables' must be an object";
+      return false;
+    }
+    for (auto &v : b["variables"].items()) {
+      m_variables[v.key()] = v.value().is_string() ? v.value().get<std::string>() : v.value().dump();
+    }
+  }
+  m_rewriter = std::make_shared<Rewriter>();
+  if (!m_rewriter->configure(b.contains("rewrite") ? b["rewrite"] : json(), error)) {
+    return false;
+  }
+  bool controlApi = false;
+  if (!getBool(b, "enable-control-api", controlApi, error)) {
+    return false;
+  }
+  m_controlApi = controlApi;
+
   if (b.contains("plugins")) {
     if (!b["plugins"].is_array()) {
       error = "broker: 'plugins' must be an array";
@@ -313,6 +337,34 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
         continue;
       }
       pc.rights = parseRights(rights);
+      if (!getStr(jp, "type", pc.type, error)) {
+        return false;
+      }
+      if (pc.type != "vscp" && pc.type != "mosquitto") {
+        error = "broker: plugin 'type' must be \"vscp\" or \"mosquitto\"";
+        return false;
+      }
+#ifdef WIN32
+      if (pc.type == "mosquitto") {
+        error = "broker: Mosquitto plugins can not be loaded on Windows";
+        return false;
+      }
+#endif
+      if (jp.contains("hooks")) {
+        if (!jp["hooks"].is_array()) {
+          error = "broker: plugin 'hooks' must be an array of hook names";
+          return false;
+        }
+        pc.hooks = 0;
+        for (auto const &h : jp["hooks"]) {
+          unsigned bit = h.is_string() ? pluginHookBit(h.get<std::string>()) : 0;
+          if (!bit) {
+            error = "broker: unknown plugin hook " + h.dump();
+            return false;
+          }
+          pc.hooks |= bit;
+        }
+      }
       if (jp.contains("options")) {
         if (!jp["options"].is_object()) {
           error = "broker: plugin 'options' must be an object";
@@ -465,7 +517,7 @@ BrokerService::restartOnlyPart(const json &b)
   }
   json j = b;
   for (auto key : { "allow-anonymous", "anonymous-rights", "users-from-config", "password-file", "acl", "acl-file",
-                    "psk-file" }) {
+                    "psk-file", "rewrite", "variables" }) {
     j.erase(key);
   }
   if (j.contains("listeners") && j["listeners"].is_array()) {
@@ -553,7 +605,8 @@ BrokerService::parseBridge(const json &jb, BridgeConfig &br, std::string &error)
       !getStr(jb, "notification-topic", br.notificationTopic, error) ||
       !getNum(jb, "restart-timeout", br.restartTimeout, error) ||
       !getNum(jb, "restart-timeout-max", br.restartTimeoutMax, error) ||
-      !getBool(jb, "round-robin", br.roundRobin, error) || !getStr(jb, "start-type", startType, error) ||
+      !getBool(jb, "round-robin", br.roundRobin, error) || !getNum(jb, "primary-retry", br.primaryRetry, error) ||
+      !getStr(jb, "start-type", startType, error) ||
       !getNum(jb, "threshold", br.threshold, error) || !getNum(jb, "idle-timeout", br.idleTimeout, error) ||
       !getNum(jb, "queue-size", br.queueSize, error)) {
     return false;
@@ -707,11 +760,42 @@ BrokerService::reload(const json &b, const json &remoteUsers, std::string &error
       m_listenerAuth[i]->replaceWith(*fresh.m_listenerAuth[i]);
     }
   }
-  if (m_broker) {
-    Broker *broker = m_broker.get();
-    broker->post([broker]() { broker->refreshUsers(); });
+  // Variables and rewrite rules
+  m_variables = fresh.m_variables;
+  applyVariables();
+  if (m_server) {
+    std::vector<AuthExtensionPtr> ext;
+    for (auto const &e : m_extensions) {
+      if (e != m_rewriter) {
+        ext.push_back(e);
+      }
+    }
+    if (fresh.m_rewriter && fresh.m_rewriter->size()) {
+      ext.insert(ext.begin() + (m_dynsec ? 1 : 0), fresh.m_rewriter);
+    }
+    m_extensions = ext;
+    m_auth.setExtensions(m_extensions);
+    for (auto &am : m_listenerAuth) {
+      am->setExtensions(m_extensions);
+    }
   }
-  spdlog::info("MQTT broker: users and ACLs reloaded ({} users)", m_auth.userCount() - 1);
+  m_rewriter   = fresh.m_rewriter;
+  m_controlApi = fresh.m_controlApi.load();
+  if (m_broker) {
+    Broker *broker     = m_broker.get();
+    ExtensionList snap = m_auth.extensions();
+    broker->post([broker, snap]() {
+      broker->refreshUsers();
+      for (auto const &e : *snap) {
+        if (e->hooks() & HOOK_RELOAD) {
+          e->reload();
+        }
+      }
+    });
+  }
+  spdlog::info("MQTT broker: users, ACLs, variables and rewrite rules reloaded ({} users, {} rules)",
+               m_auth.userCount() - 1,
+               m_rewriter ? m_rewriter->size() : 0);
   return true;
 }
 
@@ -730,9 +814,10 @@ BrokerService::start(std::string &error)
   if (m_server) {
     return true;
   }
-  // Extensions: dynamic security, then the plugins in their order
+  // Extensions: dynamic security, the rewrite rules, then the plugins in their order
   m_extensions.clear();
   m_dynsec.reset();
+  applyVariables();
   if (m_dynsecEnabled) {
     m_dynsec = std::make_shared<DynamicSecurity>();
     if (!m_dynsec->load(m_dynsecFile, m_dynsecAdminUser, m_dynsecAdminPassword, error)) {
@@ -741,15 +826,33 @@ BrokerService::start(std::string &error)
     }
     m_extensions.push_back(m_dynsec);
   }
+  if (m_rewriter && m_rewriter->size()) {
+    m_extensions.push_back(m_rewriter);
+  }
   for (auto const &pc : m_pluginConfigs) {
-    auto plugin = std::make_shared<Plugin>();
-    if (!plugin->load(pc.path, pc.options, pc.rights, error)) {
-      m_extensions.clear();
-      m_dynsec.reset();
-      return false;
+    AuthExtensionPtr ext;
+    if (pc.type == "mosquitto") {
+#ifndef WIN32
+      auto mp = std::make_shared<MosquittoPlugin>();
+      if (!mp->load(pc.path, pc.options, pc.rights, error)) {
+        m_extensions.clear();
+        m_dynsec.reset();
+        return false;
+      }
+      ext = mp;
+#endif
     }
-    spdlog::info("MQTT broker: plugin {} loaded", pc.path);
-    m_extensions.push_back(plugin);
+    else {
+      auto plugin = std::make_shared<Plugin>();
+      if (!plugin->load(pc.path, pc.options, pc.rights, pc.hooks, error)) {
+        m_extensions.clear();
+        m_dynsec.reset();
+        return false;
+      }
+      ext = plugin;
+    }
+    spdlog::info("MQTT broker: {} plugin {} loaded", pc.type, pc.path);
+    m_extensions.push_back(ext);
   }
   m_auth.setExtensions(m_extensions);
   for (auto &am : m_listenerAuth) {
@@ -765,31 +868,20 @@ BrokerService::start(std::string &error)
     }
     return nullptr;
   });
+  PluginHost::set(m_broker.get());
   if (m_dynsec) {
     Broker *broker = m_broker.get();
     m_dynsec->setKickHandler(
       [broker](const std::string &username) { broker->post([broker, username]() { broker->disconnectUser(username); }); });
-    DynamicSecurity *ds = m_dynsec.get();
-    m_broker->setControlHandler([broker, ds](const BrokerUserPtr &user,
-                                             const std::string &username,
-                                             const std::string &clientId,
-                                             const std::string &topic,
-                                             const std::string &payload) {
-      if (topic != DYNSEC_TOPIC) {
-        return false;
-      }
-      if (!ds->mayControl(user.get(), username, clientId)) {
-        spdlog::info("MQTT broker: {} ({}) may not use dynamic security", clientId, username);
-        return true;
-      }
-      Message reply;
-      reply.topic   = DYNSEC_RESPONSE_TOPIC;
-      reply.payload = ds->handleCommands(payload);
-      reply.qos     = 1;
-      broker->publish(reply);
-      return true;
-    });
   }
+  m_broker->setControlHandler([this](const BrokerUserPtr &user,
+                                     const std::string &username,
+                                     const std::string &clientId,
+                                     const std::string &topic,
+                                     const std::string &payload) {
+    handleControl(user, username, clientId, topic, payload);
+    return true;
+  });
   if (m_persistence) {
     std::string perr;
     if (!m_broker->loadState(m_persistenceFile, perr)) {
@@ -852,6 +944,7 @@ BrokerService::stop(void)
   }
   m_bridges.clear();
   m_server.reset();
+  PluginHost::set(nullptr);
   m_broker.reset();
   // After the broker: nothing calls the extensions any more
   m_auth.setExtensions({});
@@ -863,8 +956,192 @@ BrokerService::stop(void)
 }
 
 void
+BrokerService::applyVariables(void)
+{
+  TemplateVariables &tv = TemplateVariables::instance();
+  for (auto const &n : m_appliedVariables) {
+    if (!m_variables.count(n)) {
+      tv.erase(n);
+    }
+  }
+  m_appliedVariables.clear();
+  for (auto const &v : m_variables) {
+    tv.set(v.first, v.second);
+    m_appliedVariables.insert(v.first);
+  }
+}
+
+bool
+BrokerService::controlAllowed(const BrokerUser *user,
+                              const std::string &username,
+                              const std::string &clientId,
+                              const std::string &topic) const
+{
+  if (user && (user->loopbackOnly || (user->rights & RIGHT_SHUTDOWN) != 0)) {
+    return true; // The daemon or a VSCP administrator
+  }
+  // An extension (a Mosquitto dynamic security plugin, for one) may allow it
+  for (auto const &e : *m_auth.extensions()) {
+    ExtDecision d = e->aclCheck(user, username, clientId, topic, ACL_WRITE);
+    if (d == EXT_ALLOW) {
+      return true;
+    }
+    if (d == EXT_DENY) {
+      return false;
+    }
+  }
+  return false;
+}
+
+void
+BrokerService::handleControl(const BrokerUserPtr &user,
+                             const std::string &username,
+                             const std::string &clientId,
+                             const std::string &topic,
+                             const std::string &payload)
+{
+  Broker *broker = m_broker.get();
+  auto reply     = [broker](const std::string &t, const std::string &p, uint8_t qos) {
+    Message m;
+    m.topic   = t;
+    m.payload = p;
+    m.qos     = qos;
+    broker->publish(m);
+  };
+
+  // The built-in dynamic security (it checks access itself)
+  if (m_dynsec && topic == DYNSEC_TOPIC) {
+    if (!m_dynsec->mayControl(user.get(), username, clientId)) {
+      spdlog::info("MQTT broker: {} ({}) may not use dynamic security", clientId, username);
+      return;
+    }
+    reply(DYNSEC_RESPONSE_TOPIC, m_dynsec->handleCommands(payload), 1);
+    return;
+  }
+
+  if (!controlAllowed(user.get(), username, clientId, topic)) {
+    spdlog::info("MQTT broker: {} ({}) may not publish to {}", clientId, username, topic);
+    return;
+  }
+  if (m_controlApi && topic == "$CONTROL/broker/v1") {
+    reply("$CONTROL/broker/v1/response", brokerControl(payload), 0);
+    return;
+  }
+  for (auto const &e : *m_auth.extensions()) {
+    for (auto const &t : e->controlTopics()) {
+      if (t == topic) {
+        static const std::string none;
+        ExtClient ec(clientId, username, none, none);
+        ec.user = user.get();
+        e->control(ec, topic, payload);
+        return;
+      }
+    }
+  }
+  // As Mosquitto: tell the client nobody serves the topic
+  reply(topic + "/response", "{\"error\":\"endpoint not available\"}", 0);
+}
+
+std::string
+BrokerService::brokerControl(const std::string &payload) const
+{
+  json resp = { { "responses", json::array() } };
+  auto fail = [&](const std::string &command, const std::string &err) {
+    resp["responses"].push_back({ { "command", command }, { "error", err } });
+  };
+  json req = json::parse(payload, nullptr, false);
+  if (req.is_discarded()) {
+    fail("Unknown command", "Payload not valid JSON");
+    return resp.dump();
+  }
+  if (!req.is_object() || !req.contains("commands") || !req["commands"].is_array()) {
+    fail("Unknown command", "Invalid/missing commands");
+    return resp.dump();
+  }
+  for (auto const &cmd : req["commands"]) {
+    if (!cmd.is_object()) {
+      fail("Unknown command", "Command not an object");
+      break;
+    }
+    if (!cmd.contains("command") || !cmd["command"].is_string()) {
+      fail("Unknown command", "Missing command");
+      break;
+    }
+    std::string name = cmd["command"].get<std::string>();
+    if (cmd.contains("correlationData") && !cmd["correlationData"].is_string()) {
+      fail(name, "Invalid correlationData data type.");
+      break;
+    }
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char) tolower(c); });
+    json r = { { "command", name } };
+    if (lower == "listplugins") {
+      json plugins = json::array();
+      for (auto const &e : *m_auth.extensions()) {
+        json p = { { "name", e->name() } };
+        if (!e->version().empty()) {
+          p["version"] = e->version();
+        }
+        p["control-endpoints"] = e->controlTopics();
+        plugins.push_back(p);
+      }
+      r["data"] = { { "plugins", plugins } };
+    }
+    else if (lower == "listlisteners") {
+      json listeners = json::array();
+      for (size_t i = 0; i < m_listenerConfigs.size(); i++) {
+        const ListenerConfig &l = m_listenerConfigs[i];
+        if (l.internal) {
+          continue;
+        }
+        json j;
+        j["port"] = (m_server && l.type != ListenerConfig::UNIX) ? m_server->boundPort(i) : l.port;
+        if (l.type == ListenerConfig::UNIX) {
+          j["port"]        = 0;
+          j["socket-path"] = l.socketPath;
+        }
+        else {
+          j["protocol"] = (l.type == ListenerConfig::WS || l.type == ListenerConfig::WSS) ? "mqtt+websockets" : "mqtt";
+          if (!l.address.empty()) {
+            j["bind-address"] = l.address;
+          }
+        }
+        if (l.type == ListenerConfig::UNIX) {
+          j["protocol"] = "mqtt";
+        }
+        j["tls"] = l.type == ListenerConfig::MQTTS || l.type == ListenerConfig::WSS;
+        listeners.push_back(j);
+      }
+      r["data"] = { { "listeners", listeners } };
+    }
+    else {
+      r["error"] = "Unknown command";
+    }
+    if (cmd.contains("correlationData")) {
+      r["correlationData"] = cmd["correlationData"];
+    }
+    resp["responses"].push_back(r);
+  }
+  return resp.dump();
+}
+
+void
 BrokerService::tickHook(void)
 {
+  // The extensions' tick, about ten times a second
+  if (m_auth.hasHook(HOOK_TICK)) {
+    int64_t ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (ms - m_lastTick >= 100) {
+      m_lastTick = ms;
+      for (auto const &e : *m_auth.extensions()) {
+        if (e->hooks() & HOOK_TICK) {
+          e->tick(ms);
+        }
+      }
+    }
+  }
+
   if (!m_persistence || !m_autosaveInterval) {
     return;
   }

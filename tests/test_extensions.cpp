@@ -695,9 +695,9 @@ TEST(Plugin, LoadFailures)
 {
   std::string error;
   Plugin missing;
-  EXPECT_FALSE(missing.load("/nonexistent/plugin.so", {}, RIGHTS_USER, error));
+  EXPECT_FALSE(missing.load("/nonexistent/plugin.so", {}, RIGHTS_USER, HOOK_ALL, error));
   Plugin failing;
-  EXPECT_FALSE(failing.load(TEST_PLUGIN_PATH, { { "fail", "1" } }, RIGHTS_USER, error));
+  EXPECT_FALSE(failing.load(TEST_PLUGIN_PATH, { { "fail", "1" } }, RIGHTS_USER, HOOK_ALL, error));
   EXPECT_NE(error.find("init failed"), std::string::npos);
 }
 
@@ -705,7 +705,7 @@ TEST_F(ExtBrokerTest, PluginHooks)
 {
   auto plugin = std::make_shared<Plugin>();
   std::string error;
-  ASSERT_TRUE(plugin->load(TEST_PLUGIN_PATH, { { "closed-prefix", "secret/" } }, RIGHTS_USER, error)) << error;
+  ASSERT_TRUE(plugin->load(TEST_PLUGIN_PATH, { { "closed-prefix", "secret/" } }, RIGHTS_USER, HOOK_ALL, error)) << error;
   auth.setAllowAnonymous(true);
   auth.setExtensions({ plugin });
   make();

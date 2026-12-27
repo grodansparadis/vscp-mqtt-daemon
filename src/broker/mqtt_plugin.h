@@ -33,21 +33,58 @@
 #include "vscp_broker_plugin.h"
 
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 
 namespace vscpbroker {
 
+class Broker;
+
+/*!
+  What plugins reach of the running broker (publish, disconnect). The
+  service sets it when the broker starts and clears it when it stops.
+*/
+class PluginHost {
+public:
+  static void set(Broker *broker);
+  /// Publish (routed on the broker thread, after the current call)
+  static bool publish(const Message &msg);
+  /// Publish to one client only
+  static bool publishTo(const std::string &clientId, const Message &msg);
+  static bool kickClient(const std::string &clientId);
+  static bool kickUser(const std::string &username);
+
+private:
+  static std::mutex s_mutex;
+  static Broker *s_broker;
+};
+
+/// Hook names of the configuration's "hooks" list, as ExtHook bits (0: unknown)
+unsigned pluginHookBit(const std::string &name);
+
+/*!
+  A plugin with our interface (vscp_broker_plugin.h), version 1 or 2.
+*/
 class Plugin : public AuthExtension {
 public:
   ~Plugin();
 
   /*!
     Load the library and call its init. rights are the VSCP rights of the
-    users the plugin lets in.
+    users the plugin lets in. hookMask limits the hooks (HOOK_ALL: all the
+    library has).
   */
-  bool load(const std::string &path, const std::map<std::string, std::string> &options, uint32_t rights, std::string &error);
+  bool load(const std::string &path,
+            const std::map<std::string, std::string> &options,
+            uint32_t rights,
+            unsigned hookMask,
+            std::string &error);
 
-  std::string name(void) const override { return "plugin " + m_path; }
+  std::string name(void) const override { return m_path; }
+  std::string version(void) const override { return "vscp-plugin-" + std::to_string(m_version); }
+  unsigned hooks(void) const override { return m_hooks; }
+
   ExtDecision authenticate(const std::string &clientId,
                            const std::string &username,
                            const std::optional<std::string> &password,
@@ -58,26 +95,44 @@ public:
                        const std::string &clientId,
                        const std::string &topic,
                        uint8_t access) override;
-  ExtDecision message(const std::string &clientId,
-                      const std::string &username,
-                      const std::string &topic,
-                      const std::string &payload,
-                      uint8_t qos,
-                      bool retain) override;
-  void clientEvent(int event, const std::string &clientId, const std::string &username) override;
+  ExtDecision connecting(ExtClient &client) override;
+  void connected(const ExtClient &client) override;
+  void disconnected(const ExtClient &client, int reason) override;
+  ExtDecision subscribe(const ExtClient &client, const std::string &filter, uint8_t qos) override;
+  ExtDecision unsubscribe(const ExtClient &client, const std::string &filter) override;
+  ExtDecision messageIn(const ExtClient &client, ExtMessage &msg) override;
+  ExtDecision messageOut(const ExtClient &receiver, ExtMessage &msg) override;
+  void tick(int64_t nowMs) override;
+  void reload(void) override;
+
+  /// The API given to version 2 plugins
+  static const vscp_broker_api *api(void);
 
 private:
   void *symbol(const char *name);
+  std::vector<vscp_broker_plugin_opt> optionList(void) const;
 
   std::string m_path;
+  int m_version     = 0;
   void *m_handle    = nullptr;
   void *m_userdata  = nullptr;
   uint32_t m_rights = RIGHTS_USER;
-  vscp_broker_plugin_cleanup_t m_cleanup         = nullptr;
-  vscp_broker_plugin_basic_auth_t m_basicAuth    = nullptr;
-  vscp_broker_plugin_acl_check_t m_aclCheck      = nullptr;
-  vscp_broker_plugin_message_t m_message         = nullptr;
-  vscp_broker_plugin_client_event_t m_clientEvent = nullptr;
+  unsigned m_hooks  = 0;
+  std::map<std::string, std::string> m_options;
+  vscp_broker_plugin_cleanup_t m_cleanup                = nullptr;
+  vscp_broker_plugin_basic_auth_t m_basicAuth           = nullptr;
+  vscp_broker_plugin_acl_check_t m_aclCheck             = nullptr;
+  vscp_broker_plugin_message_t m_message                = nullptr;
+  vscp_broker_plugin_client_event_t m_clientEvent       = nullptr;
+  vscp_broker_plugin_on_connecting_t m_onConnecting     = nullptr;
+  vscp_broker_plugin_on_connected_t m_onConnected       = nullptr;
+  vscp_broker_plugin_on_subscribe_t m_onSubscribe       = nullptr;
+  vscp_broker_plugin_on_unsubscribe_t m_onUnsubscribe   = nullptr;
+  vscp_broker_plugin_on_message_in_t m_onMessageIn      = nullptr;
+  vscp_broker_plugin_on_message_out_t m_onMessageOut    = nullptr;
+  vscp_broker_plugin_on_disconnected_t m_onDisconnected = nullptr;
+  vscp_broker_plugin_on_tick_t m_onTick                 = nullptr;
+  vscp_broker_plugin_on_reload_t m_onReload             = nullptr;
 };
 
 } // namespace vscpbroker

@@ -1,0 +1,25 @@
+/* The functions of mosquitto_broker.h that the daemon exports for Mosquitto plugins (GNU ld --dynamic-list) */
+{
+  mosquitto_callback_register;
+  mosquitto_callback_unregister;
+  mosquitto_calloc;
+  mosquitto_free;
+  mosquitto_malloc;
+  mosquitto_realloc;
+  mosquitto_strdup;
+  mosquitto_log_printf;
+  mosquitto_client_address;
+  mosquitto_client_clean_session;
+  mosquitto_client_id;
+  mosquitto_client_keepalive;
+  mosquitto_client_certificate;
+  mosquitto_client_protocol;
+  mosquitto_client_protocol_version;
+  mosquitto_client_sub_count;
+  mosquitto_client_username;
+  mosquitto_set_username;
+  mosquitto_kick_client_by_clientid;
+  mosquitto_kick_client_by_username;
+  mosquitto_broker_publish;
+  mosquitto_broker_publish_copy;
+};

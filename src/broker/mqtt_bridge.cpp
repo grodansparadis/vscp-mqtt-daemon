@@ -28,6 +28,17 @@
 //
 
 
+#ifdef WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "mqtt_bridge.h"
 
 #include <mosquitto.h>
@@ -35,6 +46,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <chrono>
 
 namespace vscpbroker {
@@ -143,6 +156,7 @@ Bridge::stop(void)
     m_quit = true;
     m_thread.join();
   }
+  closeProbe();
   if (m_mosq) {
     mosquitto_destroy(m_mosq);
     m_mosq = nullptr;
@@ -228,6 +242,10 @@ Bridge::run(void)
 
     if (m_connected) {
       sendQueued();
+      checkPrimary(now);
+      if (!m_socketOpen) {
+        continue; // Going back to the first address
+      }
     }
     int rc = mosquitto_loop(m_mosq, 100, 1);
     if (rc != MOSQ_ERR_SUCCESS) {
@@ -278,6 +296,124 @@ Bridge::sendQueued(void)
   }
   m_queue.clear();
   m_lastActivity = nowMs();
+}
+
+void
+Bridge::closeProbe(void)
+{
+  if (m_probeSock >= 0) {
+#ifdef WIN32
+    closesocket((SOCKET) m_probeSock);
+#else
+    close((int) m_probeSock);
+#endif
+    m_probeSock = -1;
+  }
+}
+
+void
+Bridge::checkPrimary(int64_t now)
+{
+  if (m_cfg.roundRobin || !m_cfg.primaryRetry || m_addrIndex == 0 || m_cfg.addresses.size() < 2) {
+    closeProbe();
+    return;
+  }
+  bool back = false;
+  if (m_probeSock < 0) {
+    if (now < m_nextProbe) {
+      return;
+    }
+    m_nextProbe = now + (int64_t) m_cfg.primaryRetry * 1000;
+    // A non-blocking TCP connect to the first address
+    const BridgeAddress &a = m_cfg.addresses[0];
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(a.host.c_str(), std::to_string(a.port).c_str(), &hints, &res) != 0 || !res) {
+      return;
+    }
+#ifdef WIN32
+    SOCKET fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd == INVALID_SOCKET) {
+      freeaddrinfo(res);
+      return;
+    }
+    u_long nb = 1;
+    ioctlsocket(fd, FIONBIO, &nb);
+    int rc     = connect(fd, res->ai_addr, (int) res->ai_addrlen);
+    bool now_  = rc == 0;
+    bool going = rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+      freeaddrinfo(res);
+      return;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rc     = connect(fd, res->ai_addr, res->ai_addrlen);
+    bool now_  = rc == 0;
+    bool going = rc != 0 && errno == EINPROGRESS;
+#endif
+    freeaddrinfo(res);
+    m_probeSock    = (intptr_t) fd;
+    m_probeStarted = now;
+    if (now_) {
+      back = true;
+    }
+    else if (!going) {
+      closeProbe();
+      return;
+    }
+  }
+  if (!back) {
+#ifdef WIN32
+    WSAPOLLFD pfd;
+    pfd.fd     = (SOCKET) m_probeSock;
+    pfd.events = POLLOUT;
+    int n      = WSAPoll(&pfd, 1, 0);
+#else
+    struct pollfd pfd;
+    pfd.fd     = (int) m_probeSock;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int n      = poll(&pfd, 1, 0);
+#endif
+    if (n == 0) {
+      if (now - m_probeStarted > 5000) {
+        closeProbe(); // No answer: try again later
+      }
+      return;
+    }
+    int err       = 0;
+    socklen_t len = sizeof(err);
+    if (n < 0 || getsockopt((decltype(pfd.fd)) m_probeSock, SOL_SOCKET, SO_ERROR, (char *) &err, &len) != 0 || err != 0) {
+      closeProbe();
+      return;
+    }
+    back = true;
+  }
+  closeProbe();
+
+  // The first address answers: leave this one and connect to it
+  spdlog::info("MQTT broker: bridge {}: {}:{} is reachable again, moving back to it",
+               m_cfg.name,
+               m_cfg.addresses[0].host,
+               m_cfg.addresses[0].port);
+  if (m_cfg.notifications) {
+    mosquitto_publish(m_mosq, nullptr, m_cfg.notificationTopic.c_str(), 1, "0", 1, true);
+  }
+  mosquitto_disconnect(m_mosq);
+  mosquitto_loop(m_mosq, 100, 1); // Sends the DISCONNECT and calls onDisconnect
+  if (m_connected) {
+    m_connected = false;
+    notify(false);
+  }
+  m_socketOpen  = false;
+  m_addrIndex   = 0;
+  m_backoff     = 0;
+  m_nextAttempt = now;
 }
 
 void

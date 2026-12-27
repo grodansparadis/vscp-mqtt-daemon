@@ -66,7 +66,9 @@ public:
   void setKickHandler(std::function<void(const std::string &username)> fn) { m_kick = fn; }
 
   // AuthExtension
-  std::string name(void) const override { return "dynamic security"; }
+  std::string name(void) const override { return "dynamic-security"; }
+  unsigned hooks(void) const override { return 0; } // Only authentication and ACLs
+  std::vector<std::string> controlTopics(void) const override { return { DYNSEC_TOPIC }; }
   ExtDecision authenticate(const std::string &clientId,
                            const std::string &username,
                            const std::optional<std::string> &password,

@@ -34,6 +34,7 @@
 #ifndef VSCP_BROKER_MQTT_AUTH_H
 #define VSCP_BROKER_MQTT_AUTH_H
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -99,7 +100,8 @@ struct BrokerUser {
   vscpEventFilter filter;
   uint32_t flags  = 0;
   bool loopbackOnly = false;
-  std::string source;     // "config", "password-file", "internal", "dynamic-security", "plugin"
+  std::string source;     // "config", "password-file", "internal", "dynamic-security", "plugin",
+                         // "mosquitto-plugin:<path>"
 
   bool can(uint32_t right) const { return (rights & right) == right; }
   bool isAllowedToSendEvent(uint16_t vscpClass, uint16_t vscpType) const;
@@ -191,24 +193,35 @@ public:
                         std::string &saltedPassword,
                         BrokerUserPtr &user) const;
 
-  /// Extensions (plugins, dynamic security), asked before the built-in users and ACLs
+  /// Extensions (plugins, dynamic security, rewrite rules), asked before the built-in users and ACLs
   void setExtensions(const std::vector<AuthExtensionPtr> &ext);
-  std::vector<AuthExtensionPtr> extensions(void) const;
+  /// The extensions now (never null; no lock is taken)
+  ExtensionList extensions(void) const;
+  /// The ExtHook bits of all extensions
+  unsigned hooks(void) const { return m_hooks.load(std::memory_order_relaxed); }
+  bool hasHook(unsigned hook) const { return (hooks() & hook) != 0; }
 
-  /// Extensions' say on a published message (false: drop it)
-  bool messageAllowed(const std::string &clientId,
-                      const std::string &username,
-                      const std::string &topic,
-                      const std::string &payload,
-                      uint8_t qos,
-                      bool retain) const;
-
-  /// Tell the extensions a client connected or disconnected
-  void clientEvent(int event, const std::string &clientId, const std::string &username) const;
+  /// Hooks. Each extension is asked in its order.
+  ExtDecision connecting(ExtClient &client) const;
+  void connected(const ExtClient &client) const;
+  void disconnected(const ExtClient &client, int reason) const;
+  bool subscribeAllowed(const ExtClient &client, const std::string &filter, uint8_t qos) const;
+  bool unsubscribeAllowed(const ExtClient &client, const std::string &filter) const;
+  /// false: drop the message. msg holds the changes.
+  bool messageIn(const ExtClient &client, ExtMessage &msg) const;
+  bool messageOut(const ExtClient &receiver, ExtMessage &msg) const;
+  /// The first extension that knows the method answers
+  ExtAuthResult extendedAuth(bool start,
+                             const ExtClient &client,
+                             const std::string &method,
+                             const std::string &dataIn,
+                             std::string &dataOut,
+                             BrokerUserPtr &user) const;
 
   /// TLS-PSK keys: a Mosquitto psk_file ("identity:hexkey" lines)
   bool loadPskFile(const std::string &path, std::string &error);
-  bool pskKey(const std::string &identity, std::string &key) const;
+  /// A PSK key: the extensions first, then the PSK file
+  bool pskKey(const std::string &identity, std::string &key, const std::string &hint = "") const;
   size_t pskCount(void) const;
 
   /*!
@@ -257,7 +270,8 @@ private:
   // Successful verifications (argon2 is slow): user -> SHA-256 of password
   std::map<std::string, std::string> m_verified;
 
-  std::vector<AuthExtensionPtr> m_ext;
+  ExtensionList m_ext;                 // Read and replaced with std::atomic_load/store
+  std::atomic<unsigned> m_hooks{ 0 };
   std::map<std::string, std::string> m_psk; // identity -> key
 };
 

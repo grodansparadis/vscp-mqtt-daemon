@@ -7,6 +7,13 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Broker: plugin interface version 2 with hooks at each step: connecting (refuse, change the user name), validating, connected, subscribe, unsubscribe, message in (change the topic, payload, QoS or retain, or drop it, before it is routed), message out (change a message for one receiver, or skip it), disconnected, tick and reload. Plugins get an API to publish, kick clients, change messages, set variables and use templates. The `hooks` list of a plugin turns hooks off. Version 1 plugins still load
+- Broker: templates with Mustache syntax (`{{topic.1}}`, `{{clientid}}`, `{{json.a.b}}`, `{{vscp.class}}`, `{{vscp.value}}`, `{{isotime}}`, `{{env.X}}`, filters, sections), compiled once, and `variables` in the configuration
+- Broker: `rewrite` rules that change topics and payloads with templates, or drop messages, for messages in or (per receiver) out, without a plugin
+- Broker: Mosquitto plugins (interface version 5, Linux and macOS) with `"type": "mosquitto"`, such as Mosquitto's own dynamic security plugin: basic and extended authentication, ACL checks, PSK keys, $CONTROL topics, message changes, tick, disconnect and reload events
+- Broker: Mosquitto's `$CONTROL/broker/v1` (`listPlugins`, `listListeners`) with `enable-control-api`, and `{"error":"endpoint not available"}` for other `$CONTROL` topics
+- Broker: without `round-robin`, a bridge on another address checks the first address every `primary-retry` seconds (5) and moves back to it when it answers, as Mosquitto does
+
 ## v26.12.159 - 2026-12-26
 
 - New: an optional internal MQTT broker, so no separate broker (such as Mosquitto) is needed. Turn it on with `"broker": { "enable": true }`; the daemon and each driver use it when their `mqtt` `host` is `"internal"`, empty or not given, and other brokers as before. MQTT 3.1, 3.1.1 and 5.0 with QoS 0-2, retained messages, wills (with will delay), persistent sessions, shared subscriptions, subscription identifiers, topic aliases and message expiry. Listeners for MQTT, MQTT over TLS (client certificates, certificate name as user name), WebSockets, secure WebSockets and Unix sockets, each with an optional mount point and connection limit. Users are the `remoteuser` users of the configuration, as in the VSCP TCP/IP daemon (argon2 passwords from vscp-mkpasswd, privileges, allowed remotes, allowed events and filters), plus Mosquitto password files. ACLs as JSON or a Mosquitto ACL file, VSCP send and receive rights for VSCP event payloads, $SYS topics, persistence to disk, and bridges to other brokers. See docs/internal_mqtt_broker.md

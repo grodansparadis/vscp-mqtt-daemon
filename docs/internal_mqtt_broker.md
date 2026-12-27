@@ -74,7 +74,10 @@ All keys are optional, except `enable` to turn the broker on.
 | psk-file | | TLS-PSK keys, as Mosquitto's `psk_file`: lines of `identity:key`, the key in hex. See [TLS-PSK](#tls-psk). |
 | per-listener-settings | false | Each listener has its own users and ACLs. See [Users and ACLs per listener](#users-and-acls-per-listener). |
 | dynamic-security | | Dynamic security, see [Dynamic security](#dynamic-security). |
-| plugins | [] | Plugins, see [Plugins](#plugins). |
+| plugins | [] | Plugins, see [Plugins](#plugins) and [Mosquitto plugins](#mosquitto-plugins). |
+| rewrite | [] | Rules that change messages, see [Rewrite rules](#rewrite-rules). |
+| variables | {} | Names and values for templates, see [Templates](#templates). |
+| enable-control-api | false | Answer Mosquitto's `$CONTROL/broker/v1` requests, see [Control API](#control-api). |
 | check-vscp-rights | true | Apply the VSCP event rights to payloads that are VSCP events. |
 | persistence | false | Save retained messages and persistent sessions. |
 | persistence-file | /var/lib/vscp/mqttvscpd/broker.json | Where the state is saved. The daemon's user (`runasuser`) must be able to write the folder. |
@@ -304,7 +307,8 @@ A bridge connects the internal broker to another broker, as a Mosquitto bridge d
 | address | | Host name or address of the other broker. Required, unless `addresses` is there. |
 | port | 1883 | Its port. |
 | addresses | | More addresses of the other broker (after `address`): "host", "host:port", "[ipv6]:port" or `{ "address": "host", "port": 1883 }`. When a connection fails, the next one is tried. |
-| round-robin | false | false: after a lost connection, start again with the first address. true: go on with the next address each time. |
+| round-robin | false | false: after a lost connection, start again with the first address, and while connected to another address, check the first one every `primary-retry` seconds and move back to it when it answers (as Mosquitto does). true: go on with the next address each time. |
+| primary-retry | 5 | Seconds between checks of the first address (0: no checks). Not used with `round-robin`. |
 | start-type | "automatic" | `automatic`: connect at start and always reconnect. `lazy`: connect when `threshold` messages wait to go out, and disconnect after `idle-timeout` seconds without messages. `once`: connect at start, and do not reconnect after the connection is lost. |
 | threshold | 10 | Lazy: messages that start the connection. |
 | idle-timeout | 60 | Lazy: seconds without messages before the bridge disconnects. |
@@ -366,11 +370,12 @@ How it works with the rest of the broker:
 
 ## Plugins
 
-A plugin is a shared library that the broker loads at start. It can check logins, topic access and published messages, and is told when clients connect and disconnect. Its interface is the C header `vscp_broker_plugin.h` in the source (`src/broker`).
+A plugin is a shared library that the broker loads at start. It can check logins and topic access, and it can hook into each step of a client's life: connecting, validating, connected, subscribing, each message received from a client (to change or drop it before it is routed), each message sent to a client (to change it for that client), and disconnecting. Its interface is the C header `vscp_broker_plugin.h` in the source (`src/broker`).
 
 ```json
 "plugins": [
-  { "path": "/usr/lib/vscp/broker/my-auth.so", "vscp-rights": "user",
+  { "path": "/usr/lib/vscp/broker/my-plugin.so", "vscp-rights": "user",
+    "hooks": [ "message_in", "connected" ],
     "options": { "server": "ldap://ldap.example.com" } }
 ]
 ```
@@ -378,38 +383,77 @@ A plugin is a shared library that the broker loads at start. It can check logins
 | Key | Description |
 | --- | ----------- |
 | path | The library (.so, .dylib or .dll). |
+| type | `vscp` (the default) or `mosquitto`, see [Mosquitto plugins](#mosquitto-plugins). |
 | options | Strings given to the plugin's init function. |
 | vscp-rights | VSCP rights of the users the plugin lets in (as `privilege`), default "user". |
+| hooks | The hooks to call, from `connecting`, `connected`, `subscribe`, `unsubscribe`, `message_in`, `message_out`, `disconnected`, `tick` and `reload`. Default: all the plugin exports. The login and access checks are always called. |
 | enable | false to skip the plugin. |
 
-A plugin exports these C functions; only `vscp_broker_plugin_version` is required:
+A plugin exports these C functions. Only `vscp_broker_plugin_version` is required; export only the hooks you need, since the broker skips the hooks no plugin has.
+
+| Function | When |
+| -------- | ---- |
+| `int vscp_broker_plugin_version(void)` | Return `VSCP_BROKER_PLUGIN_VERSION` (2). |
+| `int vscp_broker_plugin_init(void **userdata, const struct vscp_broker_plugin_opt *opts, int count, const struct vscp_broker_api *api)` | Called once. Not 0: the broker does not start. Keep `api`. |
+| `void vscp_broker_plugin_cleanup(void *userdata)` | When the broker stops. |
+| `int vscp_broker_plugin_on_connecting(void *ud, struct vscp_broker_client *client)` | A CONNECT, before validation. `DENY` refuses the client; `api->client_set_username` changes the user name it is validated as. |
+| `int vscp_broker_plugin_basic_auth(void *ud, const char *clientid, const char *username, const char *password, const char *address)` | Validating a user name and password. password is NULL when the client sent none. |
+| `void vscp_broker_plugin_on_connected(void *ud, const struct vscp_broker_client *client)` | The client is connected. |
+| `int vscp_broker_plugin_acl_check(void *ud, const char *clientid, const char *username, const char *topic, int access)` | Topic access: `VSCP_BROKER_ACL_READ`, `_WRITE`, `_SUBSCRIBE` or `_UNSUBSCRIBE`. |
+| `int vscp_broker_plugin_on_subscribe(void *ud, const struct vscp_broker_client *client, const char *filter, int qos)` | After the access check. `DENY` refuses the subscription. |
+| `int vscp_broker_plugin_on_unsubscribe(void *ud, const struct vscp_broker_client *client, const char *filter)` | `DENY` refuses the unsubscribe. |
+| `int vscp_broker_plugin_on_message_in(void *ud, const struct vscp_broker_client *client, struct vscp_broker_message *msg)` | A message received from a client, after the access check and before it is routed and retained. Change it with `api->msg_set_*`, or `DENY` to drop it (QoS 1 and 2 publishers get "not authorized"). |
+| `int vscp_broker_plugin_on_message_out(void *ud, const struct vscp_broker_client *receiver, struct vscp_broker_message *msg)` | A message about to be sent to a client. A change is for that client only; `DENY` skips the client. |
+| `void vscp_broker_plugin_on_disconnected(void *ud, const struct vscp_broker_client *client, int reason)` | The client is gone: `VSCP_BROKER_DISCONNECT_NORMAL` or `_LOST`. |
+| `void vscp_broker_plugin_on_tick(void *ud, int64_t now_ms)` | About ten times a second. |
+| `void vscp_broker_plugin_on_reload(void *ud, const struct vscp_broker_plugin_opt *opts, int count)` | After a reload (SIGHUP). |
+
+The checks and hooks return `VSCP_BROKER_PLUGIN_ALLOW`, `VSCP_BROKER_PLUGIN_DENY` or `VSCP_BROKER_PLUGIN_DEFER`. Dynamic security is asked first, then the rewrite rules, then the plugins in their order; for the checks, the first that does not defer decides, and when all defer, the broker's own users and ACLs do. A message passes through every message hook in turn, each seeing the changes of the ones before.
+
+The `api` a plugin gets in init has:
 
 | Function | |
 | -------- | - |
-| `int vscp_broker_plugin_version(void)` | Return `VSCP_BROKER_PLUGIN_VERSION`. |
-| `int vscp_broker_plugin_init(void **userdata, const struct vscp_broker_plugin_opt *opts, int count)` | Called once. Not 0: the broker does not start. |
-| `void vscp_broker_plugin_cleanup(void *userdata)` | Called when the broker stops. |
-| `int vscp_broker_plugin_basic_auth(void *userdata, const char *clientid, const char *username, const char *password, const char *address)` | A login. password is NULL when the client sent none. |
-| `int vscp_broker_plugin_acl_check(void *userdata, const char *clientid, const char *username, const char *topic, int access)` | Topic access: `VSCP_BROKER_ACL_READ`, `_WRITE`, `_SUBSCRIBE` or `_UNSUBSCRIBE`. |
-| `int vscp_broker_plugin_message(void *userdata, const char *clientid, const char *username, const char *topic, const void *payload, int payloadlen, int qos, int retain)` | A published message. |
-| `void vscp_broker_plugin_client_event(void *userdata, int event, const char *clientid, const char *username)` | `VSCP_BROKER_EVENT_CONNECTED` or `_DISCONNECTED`. |
+| `log(level, text)` | Write to the daemon's log. |
+| `publish(topic, payload, len, qos, retain)` | Publish a message. |
+| `kick_client(clientid)`, `kick_user(username)` | Disconnect clients. |
+| `msg_set_topic`, `msg_set_payload`, `msg_set_qos`, `msg_set_retain` | Change a message in `on_message_in` and `on_message_out`. The fields of `msg` show the change at once. |
+| `client_set_username(client, name)` | In `on_connecting`. |
+| `set_variable(name, value)`, `get_variable(name, buf, len)` | The variables of the [templates](#templates), shared with the configuration and other plugins. |
+| `template_compile(text, err, errlen)`, `template_render(tpl, client, msg, &len)`, `template_free(tpl)` | Templates: compile once in init, render in the hooks. |
 
-The checks return `VSCP_BROKER_PLUGIN_ALLOW`, `VSCP_BROKER_PLUGIN_DENY` or `VSCP_BROKER_PLUGIN_DEFER`. Dynamic security is asked first, then the plugins in their order; the first that does not defer decides, and when all defer, the broker's own users and ACLs do. The broker calls the functions from its own thread, one at a time, so a slow plugin slows the broker down.
+Speed: the broker calls the hooks from its own thread, one at a time, so a slow plugin slows the whole broker down. A message is copied only when a hook changes it, the C structures are filled once per message, and a compiled template renders in a couple of microseconds. Do slow work (a database, the network) in a thread of the plugin's own, and publish the result with `api->publish`.
 
-A small plugin:
+A small plugin that puts the site in front of every topic below `sensor/` and drops empty messages:
 
 ```c
 #include "vscp_broker_plugin.h"
 #include <string.h>
 
+static const struct vscp_broker_api *api;
+static struct vscp_broker_template *topic;
+
 VSCP_BROKER_PLUGIN_EXPORT int vscp_broker_plugin_version(void) { return VSCP_BROKER_PLUGIN_VERSION; }
 
 VSCP_BROKER_PLUGIN_EXPORT int
-vscp_broker_plugin_acl_check(void *ud, const char *clientid, const char *username, const char *topic, int access)
+vscp_broker_plugin_init(void **ud, const struct vscp_broker_plugin_opt *opts, int count, const struct vscp_broker_api *a)
 {
-  /* Nobody writes below "locked/" */
-  if (access == VSCP_BROKER_ACL_WRITE && strncmp(topic, "locked/", 7) == 0) {
+  char err[200];
+  api   = a;
+  topic = api->template_compile("{{site}}/{{topic}}", err, sizeof(err));
+  return topic ? 0 : 1;
+}
+
+VSCP_BROKER_PLUGIN_EXPORT void vscp_broker_plugin_cleanup(void *ud) { api->template_free(topic); }
+
+VSCP_BROKER_PLUGIN_EXPORT int
+vscp_broker_plugin_on_message_in(void *ud, const struct vscp_broker_client *client, struct vscp_broker_message *msg)
+{
+  if (msg->payloadlen == 0) {
     return VSCP_BROKER_PLUGIN_DENY;
+  }
+  if (strncmp(msg->topic, "sensor/", 7) == 0) {
+    api->msg_set_topic(msg, api->template_render(topic, client, msg, NULL));
   }
   return VSCP_BROKER_PLUGIN_DEFER;
 }
@@ -418,6 +462,94 @@ vscp_broker_plugin_acl_check(void *ud, const char *clientid, const char *usernam
 ```bash
 gcc -shared -fPIC -o my-plugin.so my-plugin.c -I/path/to/vscp-mqtt-daemon/src/broker
 ```
+
+Version 1 plugins (init with three arguments, `vscp_broker_plugin_message` and `vscp_broker_plugin_client_event`) are still loaded.
+
+### Templates
+
+Templates are text with `{{name}}` tags, as in Mustache. The rewrite rules and plugins use them. A template is compiled once, when the configuration is read, so rendering is fast.
+
+| Tag | Value |
+| --- | ----- |
+| `{{clientid}}`, `{{username}}`, `{{address}}`, `{{listener}}`, `{{protocol}}` | The client (in a rewrite rule `out`: the receiver). |
+| `{{topic}}`, `{{topic.0}}`, `{{topic.1}}` ... | The topic, or one level of it (from 0). |
+| `{{payload}}`, `{{payloadlen}}`, `{{qos}}`, `{{retain}}` | The message. |
+| `{{json.a.b.0}}` | A value in a JSON payload (objects and arrays as JSON). |
+| `{{vscp.class}}`, `vscp.type`, `vscp.guid`, `vscp.nickname`, `vscp.head`, `vscp.obid`, `vscp.timestamp`, `vscp.datetime`, `vscp.data`, `vscp.sizedata` | A VSCP event in the payload (JSON, XML or string form). |
+| `{{vscp.value}}`, `{{vscp.unit}}`, `{{vscp.sensorindex}}` | The value of a VSCP measurement event. |
+| `{{timestamp}}`, `{{timestamp_ms}}`, `{{isotime}}`, `{{date}}`, `{{time}}` | Now (UTC). |
+| `{{env.NAME}}` | An environment variable. |
+| `{{name}}` or `{{var.name}}` | A variable from `variables` or a plugin. |
+
+Values are put in as they are (this is not HTML: `{{x}}`, `{{{x}}}` and `{{&x}}` are the same). Filters change a value: `{{payload|json}}` (escaped for a JSON string), `upper`, `lower`, `trim` and `base64`, several as `{{payload|trim|upper}}`. A value that is not there is empty. Sections: `{{#vscp.class}}...{{/vscp.class}}` is shown when the value is there and is not empty, `0` or `false`, and `{{^name}}...{{/name}}` when it is not. `{{! a comment }}` is left out.
+
+```json
+"variables": { "site": "home", "building": "b1" }
+```
+
+Variables are reloaded with SIGHUP.
+
+### Rewrite rules
+
+Rewrite rules change topics and payloads without a plugin. Rules with `direction` `in` (the default) work on each message received from a client, before it is routed and retained; rules with `out` work on each message sent to a client, for that client only. The rules are tried in order and each rule whose `topic` filter matches is used (stop with `last`).
+
+```json
+"rewrite": [
+  { "topic": "vscp/#",
+    "new-topic": "{{site}}/{{vscp.guid}}/{{vscp.class}}/{{vscp.type}}" },
+  { "topic": "sensor/+/raw",
+    "new-topic": "sensor/{{topic.1}}/value",
+    "payload": "{\"value\":{{{payload}}},\"from\":\"{{clientid}}\",\"time\":\"{{isotime}}\"}" },
+  { "topic": "debug/#", "clientid": "^test-", "drop": true },
+  { "direction": "out", "topic": "alarm/#", "username": "^pager$",
+    "payload": "ALARM {{topic.1}}: {{payload}}", "qos": 1, "retain": false }
+]
+```
+
+| Key | Description |
+| --- | ----------- |
+| topic | The topic filter the rule is for (wildcards allowed). Required. |
+| direction | `in` (default) or `out`. |
+| clientid, username | Regular expressions the client id or user name must match (for `out`, those of the receiver). |
+| new-topic | A template for the new topic. A topic that comes out empty or with wildcards drops the message. |
+| payload | A template for the new payload. |
+| qos, retain | New QoS and retain flag (out: the QoS can only go down). |
+| drop | true: drop the message (in: QoS 1 and 2 publishers get "not authorized"). |
+| last | true: no rules after this one when it matches. |
+
+Both templates of a rule see the message as it was before that rule. The rules are reloaded with SIGHUP. They are not used for messages from the broker itself ($SYS) or that come in through the broker's own bridges.
+
+### Mosquitto plugins
+
+On Linux and macOS the broker loads plugins made for Mosquitto 2 (plugin interface version 5), such as Mosquitto's own `mosquitto_dynamic_security.so`, with `"type": "mosquitto"`. The options are given to the plugin as in `plugin_opt_*`.
+
+```json
+"plugins": [
+  { "type": "mosquitto", "path": "/usr/lib/x86_64-linux-gnu/mosquitto_dynamic_security.so",
+    "options": { "config_file": "/var/lib/vscp/mqttvscpd/dynamic-security.json" } }
+]
+```
+
+The events `MOSQ_EVT_BASIC_AUTH`, `ACL_CHECK`, `EXT_AUTH_START`, `EXT_AUTH_CONTINUE`, `PSK_KEY`, `CONTROL`, `MESSAGE`, `TICK`, `DISCONNECT` and `RELOAD` are called, and the broker functions of `mosquitto_broker.h` that plugins use are there: `mosquitto_callback_register`, the `mosquitto_client_*` functions, `mosquitto_broker_publish` and `_copy`, `mosquitto_kick_client_by_clientid` and `_by_username`, `mosquitto_log_printf` and the memory functions. A plugin's `$CONTROL` topics work with `mosquitto_ctrl`.
+
+As in Mosquitto, a topic check that all of a plugin's callbacks defer is refused for the clients that plugin logged in. The daemon's own users go on to the broker's ACLs.
+
+Not there: plugin interface versions 2 to 4, `MOSQ_EVT_CONNECT` and `MOSQ_EVT_SUBSCRIBE` (Mosquitto 2.1), `mosquitto_set_username`, client certificates for plugins, and MQTT 5 properties (plugins get none). On Windows, Mosquitto plugins can not be loaded.
+
+### Control API
+
+With `"enable-control-api": true` the broker answers Mosquitto's `$CONTROL/broker/v1` requests on `$CONTROL/broker/v1/response`, as Mosquitto 2.1 does (`mosquitto_ctrl broker`):
+
+```bash
+mosquitto_pub -u admin -P secret -t '$CONTROL/broker/v1' -m '{"commands":[{"command":"listListeners"}]}'
+```
+
+| Command | Answer |
+| ------- | ------ |
+| `listPlugins` | The extensions (dynamic security, rewrite rules, plugins): `name`, `version` and `control-endpoints`. |
+| `listListeners` | Each listener: `port`, `protocol` (`mqtt` or `mqtt+websockets`), `bind-address` or `socket-path`, and `tls`. |
+
+A client may use `$CONTROL` topics when it has the VSCP right to shut down (`admin` privilege), or when a plugin's topic check allows it. A request to a `$CONTROL` topic that nobody serves gets `{"error":"endpoint not available"}` on its `/response` topic, as in Mosquitto.
 
 ## $SYS topics
 
@@ -491,18 +623,17 @@ mosquitto_sub -h localhost -p 8883 --cafile ca.crt -u admin -P secret -t '#' -v
 
 ## Compared with Mosquitto
 
-What works as in Mosquitto: the MQTT protocol versions and features above, `mosquitto_passwd` files, ACL files, listeners with mount points, `use_identity_as_username`, `use_username_as_client_id`, `per_listener_settings`, TLS-PSK, bridges (several addresses, round robin, lazy and once start), Mosquitto bridges with `try_private`, $SYS, persistence, reload on SIGHUP, and dynamic security with `mosquitto_ctrl`.
+What works as in Mosquitto: the MQTT protocol versions and features above, `mosquitto_passwd` files, ACL files, listeners with mount points, `use_identity_as_username`, `use_username_as_client_id`, `per_listener_settings`, TLS-PSK, bridges (several addresses, round robin or a return to the first address, lazy and once start), Mosquitto bridges with `try_private`, $SYS, persistence, reload on SIGHUP, dynamic security with `mosquitto_ctrl`, Mosquitto plugins (version 5, not on Windows) and `$CONTROL/broker/v1`.
 
 What is different:
 
-* Plugins have their own interface (`vscp_broker_plugin.h`). Mosquitto plugins can not be loaded.
-* Enhanced authentication has the method SCRAM-SHA-512. Mosquitto has no method of its own; it leaves them to plugins.
-* The `$CONTROL/broker/v1` topic of Mosquitto 2.1 is not there.
-* A bridge of the internal broker does not check its first address while it is connected to another one, as Mosquitto does without `round_robin`. It goes back to the first address when the connection is lost.
+* Mosquitto plugins get the events listed in [Mosquitto plugins](#mosquitto-plugins), without MQTT 5 properties; Mosquitto 2.1's `MOSQ_EVT_CONNECT` and `MOSQ_EVT_SUBSCRIBE` are not there.
+* The broker has things of its own: its own plugin interface with hooks for each step and message changes (`vscp_broker_plugin.h`), rewrite rules, templates, and the VSCP rights.
+* Enhanced authentication has the method SCRAM-SHA-512. Mosquitto has no method of its own; it leaves them to plugins (which work here too).
 
 ## Testing
 
-The source has tests of the broker: unit tests of the packet code, topics, users, ACLs, SCRAM, dynamic security, plugins, reload, bridges and the broker itself, and tests against a running daemon with the Mosquitto clients, which cover all listener types, TLS, client certificates, TLS-PSK, `mosquitto_ctrl dynsec`, reload on SIGHUP, persistence over a restart, a bridge between two daemons and a daemon that waits for its broker.
+The source has tests of the broker: unit tests of the packet code, topics, users, ACLs, SCRAM, dynamic security, plugins (version 1, version 2 with every hook, and a Mosquitto plugin with every event), templates, rewrite rules, the control API, reload, bridges (with the return to the first address) and the broker itself, and tests against a running daemon with the Mosquitto clients, which cover all listener types, TLS, client certificates, TLS-PSK, `mosquitto_ctrl dynsec`, reload on SIGHUP, persistence over a restart, a bridge between two daemons, a daemon that waits for its broker, rewrite rules with variables, `$CONTROL/broker/v1` and Mosquitto's own dynamic security plugin (when it is installed).
 
 ```bash
 cmake -S . -B build -DMQTTVSCPD_BUILD_TESTS=ON

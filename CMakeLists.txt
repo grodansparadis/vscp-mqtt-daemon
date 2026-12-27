@@ -100,6 +100,9 @@ set(MQTTVSCPD_BROKER_SOURCES
     src/broker/mqtt_scram.cpp
     src/broker/mqtt_dynsec.cpp
     src/broker/mqtt_plugin.cpp
+    src/broker/mqtt_template.cpp
+    src/broker/mqtt_rewrite.cpp
+    src/broker/mqtt_mosquitto_plugin.cpp
     src/broker/mqtt_broker.cpp
     src/broker/mqtt_server.cpp
     src/broker/mqtt_bridge.cpp
@@ -129,6 +132,14 @@ if(NOT MQTTVSCPD_MOSQUITTO_INCLUDE_DIR OR NOT MQTTVSCPD_MOSQUITTO_LIBRARY)
 endif()
 
 add_library(mqttvscpd_broker STATIC ${MQTTVSCPD_BROKER_SOURCES})
+
+# Mosquitto plugins find the functions of mosquitto_broker.h in the program
+# that loads them: export those (Linux; macOS exports them anyway)
+set(MQTTVSCPD_PLUGIN_LINK_OPTIONS "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(MQTTVSCPD_PLUGIN_LINK_OPTIONS
+        "-Wl,--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/src/broker/mosquitto_plugin_api.list")
+endif()
 # std::optional; also raises the daemon and the tests to C++17
 target_compile_features(mqttvscpd_broker PUBLIC cxx_std_17)
 target_include_directories(mqttvscpd_broker
@@ -162,6 +173,7 @@ else()
 endif()
 
 add_executable(mqttvscpd ${MQTTVSCPD_SOURCES})
+target_link_options(mqttvscpd PRIVATE ${MQTTVSCPD_PLUGIN_LINK_OPTIONS})
 
 target_include_directories(mqttvscpd
     PRIVATE

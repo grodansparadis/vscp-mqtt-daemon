@@ -12,7 +12,8 @@ add_executable(broker-tests
     test_auth.cpp
     test_broker.cpp
     test_server.cpp
-    test_extensions.cpp)
+    test_extensions.cpp
+    test_hooks.cpp)
 
 target_include_directories(broker-tests
     PRIVATE
@@ -47,6 +48,34 @@ target_include_directories(test-broker-plugin PRIVATE ${CMAKE_SOURCE_DIR}/src/br
 set_target_properties(test-broker-plugin PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
 add_dependencies(broker-tests test-broker-plugin)
 target_compile_definitions(broker-tests PRIVATE TEST_PLUGIN_PATH="$<TARGET_FILE:test-broker-plugin>")
+
+# A version 2 plugin for the hook tests
+add_library(test-broker-plugin-v2 MODULE test_plugin_v2.c)
+target_include_directories(test-broker-plugin-v2 PRIVATE ${CMAKE_SOURCE_DIR}/src/broker)
+set_target_properties(test-broker-plugin-v2 PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+add_dependencies(broker-tests test-broker-plugin-v2)
+target_compile_definitions(broker-tests PRIVATE TEST_PLUGIN_V2_PATH="$<TARGET_FILE:test-broker-plugin-v2>")
+
+# A plugin with Mosquitto's interface (not on Windows). The test program
+# exports the functions of mosquitto_broker.h, as the daemon does.
+if(NOT WIN32)
+    target_link_options(broker-tests PRIVATE ${MQTTVSCPD_PLUGIN_LINK_OPTIONS})
+    add_library(test-mosquitto-plugin MODULE test_mosquitto_plugin.c)
+    set_target_properties(test-mosquitto-plugin PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+    if(APPLE)
+        target_link_options(test-mosquitto-plugin PRIVATE -undefined dynamic_lookup)
+    endif()
+    add_dependencies(broker-tests test-mosquitto-plugin)
+    target_compile_definitions(broker-tests PRIVATE TEST_MOSQ_PLUGIN_PATH="$<TARGET_FILE:test-mosquitto-plugin>")
+    # Mosquitto's own dynamic security plugin, when it is installed
+    find_file(MOSQUITTO_DYNSEC_PLUGIN mosquitto_dynamic_security.so
+        PATHS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib/arm-linux-gnueabihf /usr/lib
+              /usr/local/lib /opt/homebrew/lib /usr/local/opt/mosquitto/lib
+        NO_DEFAULT_PATH)
+    if(MOSQUITTO_DYNSEC_PLUGIN)
+        target_compile_definitions(broker-tests PRIVATE MOSQUITTO_DYNSEC_PLUGIN="${MOSQUITTO_DYNSEC_PLUGIN}")
+    endif()
+endif()
 
 include(GoogleTest)
 # PRE_TEST: the list is made when ctest runs, not at build time (slow under emulation)

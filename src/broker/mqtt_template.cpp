@@ -1,0 +1,792 @@
+// mqtt_template.cpp
+//
+// Templates with mustache-like {{variables}}.
+//
+// This file is part of the VSCP (https://www.vscp.org)
+//
+// The MIT License (MIT)
+//
+// Copyright © 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+
+#include "mqtt_template.h"
+#include "mqtt_auth.h"
+#include "mqtt_crypto.h"
+
+#include <nlohmann/json.hpp>
+#include <vscphelper.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+
+namespace vscpbroker {
+
+///////////////////////////////////////////////////////////////////////////////
+// Variables
+//
+
+TemplateVariables &
+TemplateVariables::instance(void)
+{
+  static TemplateVariables vars;
+  return vars;
+}
+
+void
+TemplateVariables::set(const std::string &name, const std::string &value)
+{
+  std::unique_lock<std::shared_mutex> lock(m_mutex);
+  m_vars[name] = value;
+}
+
+bool
+TemplateVariables::get(const std::string &name, std::string &value) const
+{
+  std::shared_lock<std::shared_mutex> lock(m_mutex);
+  auto it = m_vars.find(name);
+  if (it == m_vars.end()) {
+    return false;
+  }
+  value = it->second;
+  return true;
+}
+
+void
+TemplateVariables::erase(const std::string &name)
+{
+  std::unique_lock<std::shared_mutex> lock(m_mutex);
+  m_vars.erase(name);
+}
+
+void
+TemplateVariables::clear(void)
+{
+  std::unique_lock<std::shared_mutex> lock(m_mutex);
+  m_vars.clear();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Template
+//
+
+namespace {
+
+enum Filter { F_JSON, F_UPPER, F_LOWER, F_TRIM, F_BASE64 };
+
+std::string
+trimStr(const std::string &s)
+{
+  size_t b = s.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos) {
+    return "";
+  }
+  size_t e = s.find_last_not_of(" \t\r\n");
+  return s.substr(b, e - b + 1);
+}
+
+void
+jsonEscape(const std::string &in, std::string &out)
+{
+  static const char hex[] = "0123456789abcdef";
+  for (unsigned char ch : in) {
+    switch (ch) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      default:
+        if (ch < 0x20) {
+          out += "\\u00";
+          out += hex[ch >> 4];
+          out += hex[ch & 15];
+        }
+        else {
+          out += (char) ch;
+        }
+    }
+  }
+}
+
+bool
+truthy(const std::string &v)
+{
+  return !v.empty() && v != "0" && v != "false";
+}
+
+} // namespace
+
+struct Template::Node {
+  enum Type { TEXT, VAR, SECTION, INVERTED };
+  Type type = TEXT;
+  std::string text; // TEXT
+  TemplateVar var;  // VAR, SECTION, INVERTED
+  std::vector<Filter> filters;
+  std::vector<std::unique_ptr<Node>> children;
+};
+
+Template::Template() {}
+Template::~Template() {}
+
+bool
+Template::parseVar(const std::string &nameIn, TemplateVar &v)
+{
+  std::string name = trimStr(nameIn);
+  if (name.empty()) {
+    return false;
+  }
+  static const struct {
+    const char *name;
+    TemplateVar::Kind kind;
+  } fixed[] = {
+    { "clientid", TemplateVar::CLIENTID },
+    { "username", TemplateVar::USERNAME },
+    { "address", TemplateVar::ADDRESS },
+    { "listener", TemplateVar::LISTENER },
+    { "protocol", TemplateVar::PROTOCOL },
+    { "topic", TemplateVar::TOPIC },
+    { "payload", TemplateVar::PAYLOAD },
+    { "payloadlen", TemplateVar::PAYLOADLEN },
+    { "qos", TemplateVar::QOS },
+    { "retain", TemplateVar::RETAIN },
+    { "timestamp", TemplateVar::TIMESTAMP },
+    { "timestamp_ms", TemplateVar::TIMESTAMP_MS },
+    { "isotime", TemplateVar::ISOTIME },
+    { "date", TemplateVar::DATE },
+    { "time", TemplateVar::TIME },
+    { "vscp.class", TemplateVar::VSCP_CLASS },
+    { "vscp.type", TemplateVar::VSCP_TYPE },
+    { "vscp.guid", TemplateVar::VSCP_GUID },
+    { "vscp.nickname", TemplateVar::VSCP_NICKNAME },
+    { "vscp.head", TemplateVar::VSCP_HEAD },
+    { "vscp.obid", TemplateVar::VSCP_OBID },
+    { "vscp.timestamp", TemplateVar::VSCP_TIMESTAMP },
+    { "vscp.datetime", TemplateVar::VSCP_DATETIME },
+    { "vscp.data", TemplateVar::VSCP_DATA },
+    { "vscp.sizedata", TemplateVar::VSCP_SIZEDATA },
+    { "vscp.value", TemplateVar::VSCP_VALUE },
+    { "vscp.unit", TemplateVar::VSCP_UNIT },
+    { "vscp.sensorindex", TemplateVar::VSCP_SENSORINDEX },
+  };
+  for (auto const &f : fixed) {
+    if (name == f.name) {
+      v.kind = f.kind;
+      v.name = name;
+      return true;
+    }
+  }
+  if (name.compare(0, 6, "topic.") == 0) {
+    std::string n = name.substr(6);
+    if (n.empty() || n.find_first_not_of("0123456789") != std::string::npos) {
+      return false;
+    }
+    v.kind  = TemplateVar::TOPIC_LEVEL;
+    v.index = atoi(n.c_str());
+    v.name  = name;
+    return true;
+  }
+  if (name.compare(0, 5, "json.") == 0) {
+    v.kind = TemplateVar::JSON;
+    v.name = name.substr(5);
+    v.path.clear();
+    size_t start = 0;
+    while (start <= v.name.size()) {
+      size_t dot = v.name.find('.', start);
+      std::string part = v.name.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+      if (part.empty()) {
+        return false;
+      }
+      v.path.push_back(part);
+      if (dot == std::string::npos) {
+        break;
+      }
+      start = dot + 1;
+    }
+    return !v.path.empty();
+  }
+  if (name.compare(0, 4, "env.") == 0) {
+    v.kind = TemplateVar::ENV;
+    v.name = name.substr(4);
+    return !v.name.empty();
+  }
+  if (name.compare(0, 4, "var.") == 0) {
+    v.kind = TemplateVar::USER;
+    v.name = name.substr(4);
+    return !v.name.empty();
+  }
+  if (name.compare(0, 5, "vscp.") == 0) {
+    return false; // An unknown vscp.* variable is a mistake
+  }
+  v.kind = TemplateVar::USER;
+  v.name = name;
+  return true;
+}
+
+bool
+Template::compile(const std::string &text, std::string &error)
+{
+  m_source = text;
+  m_nodes.clear();
+
+  // Open sections while parsing
+  std::vector<std::pair<Node *, std::string>> open;
+  auto current = [&]() -> std::vector<std::unique_ptr<Node>> & {
+    return open.empty() ? m_nodes : open.back().first->children;
+  };
+
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t start = text.find("{{", pos);
+    if (start == std::string::npos) {
+      auto n  = std::make_unique<Node>();
+      n->text = text.substr(pos);
+      current().push_back(std::move(n));
+      break;
+    }
+    if (start > pos) {
+      auto n  = std::make_unique<Node>();
+      n->text = text.substr(pos, start - pos);
+      current().push_back(std::move(n));
+    }
+    bool triple = text.compare(start, 3, "{{{") == 0;
+    size_t end  = text.find(triple ? "}}}" : "}}", start + (triple ? 3 : 2));
+    if (end == std::string::npos) {
+      error = "No closing }} for the tag at " + std::to_string(start);
+      return false;
+    }
+    std::string tag = text.substr(start + (triple ? 3 : 2), end - start - (triple ? 3 : 2));
+    pos             = end + (triple ? 3 : 2);
+    tag             = trimStr(tag);
+    if (tag.empty()) {
+      error = "Empty tag at " + std::to_string(start);
+      return false;
+    }
+    char sigil = triple ? 0 : tag[0];
+    if (sigil == '!') {
+      continue; // Comment
+    }
+    if (sigil == '/') {
+      std::string name = trimStr(tag.substr(1));
+      if (open.empty() || open.back().second != name) {
+        error = "{{/" + name + "}} does not close an open section";
+        return false;
+      }
+      open.pop_back();
+      continue;
+    }
+    if (sigil == '#' || sigil == '^') {
+      auto n  = std::make_unique<Node>();
+      n->type = sigil == '#' ? Node::SECTION : Node::INVERTED;
+      std::string name = trimStr(tag.substr(1));
+      if (!parseVar(name, n->var)) {
+        error = "Unknown variable '" + name + "'";
+        return false;
+      }
+      Node *raw = n.get();
+      current().push_back(std::move(n));
+      open.emplace_back(raw, name);
+      continue;
+    }
+    if (sigil == '&') {
+      tag = trimStr(tag.substr(1));
+    }
+    auto n  = std::make_unique<Node>();
+    n->type = Node::VAR;
+    std::vector<std::string> parts;
+    size_t s = 0;
+    while (true) {
+      size_t bar = tag.find('|', s);
+      parts.push_back(trimStr(tag.substr(s, bar == std::string::npos ? std::string::npos : bar - s)));
+      if (bar == std::string::npos) {
+        break;
+      }
+      s = bar + 1;
+    }
+    if (!parseVar(parts[0], n->var)) {
+      error = "Unknown variable '" + parts[0] + "'";
+      return false;
+    }
+    for (size_t i = 1; i < parts.size(); i++) {
+      const std::string &f = parts[i];
+      if (f == "json") {
+        n->filters.push_back(F_JSON);
+      }
+      else if (f == "upper") {
+        n->filters.push_back(F_UPPER);
+      }
+      else if (f == "lower") {
+        n->filters.push_back(F_LOWER);
+      }
+      else if (f == "trim") {
+        n->filters.push_back(F_TRIM);
+      }
+      else if (f == "base64") {
+        n->filters.push_back(F_BASE64);
+      }
+      else {
+        error = "Unknown filter '" + f + "'";
+        return false;
+      }
+    }
+    current().push_back(std::move(n));
+  }
+  if (!open.empty()) {
+    error = "Section {{#" + open.back().second + "}} is not closed";
+    return false;
+  }
+  return true;
+}
+
+namespace {
+
+void
+renderNodes(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateContext &ctx, std::string &out)
+{
+  std::string v;
+  for (auto const &n : nodes) {
+    switch (n->type) {
+      case Template::Node::TEXT:
+        out += n->text;
+        break;
+      case Template::Node::VAR:
+        if (n->filters.empty()) {
+          ctx.value(n->var, out);
+          break;
+        }
+        v.clear();
+        ctx.value(n->var, v);
+        for (Filter f : n->filters) {
+          switch (f) {
+            case F_JSON: {
+              std::string e;
+              jsonEscape(v, e);
+              v.swap(e);
+              break;
+            }
+            case F_UPPER:
+              std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) toupper(c); });
+              break;
+            case F_LOWER:
+              std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) tolower(c); });
+              break;
+            case F_TRIM:
+              v = trimStr(v);
+              break;
+            case F_BASE64:
+              v = crypto::base64Encode(v);
+              break;
+          }
+        }
+        out += v;
+        break;
+      case Template::Node::SECTION:
+      case Template::Node::INVERTED: {
+        v.clear();
+        bool has = ctx.value(n->var, v) && truthy(v);
+        if (has == (n->type == Template::Node::SECTION)) {
+          renderNodes(n->children, ctx, out);
+        }
+        break;
+      }
+    }
+  }
+}
+
+bool
+usesKind(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateVar::Kind kind, bool any)
+{
+  for (auto const &n : nodes) {
+    if (n->type == Template::Node::TEXT) {
+      continue;
+    }
+    if (any || n->var.kind == kind) {
+      return true;
+    }
+    if (usesKind(n->children, kind, any)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+void
+Template::render(TemplateContext &ctx, std::string &out) const
+{
+  renderNodes(m_nodes, ctx, out);
+}
+
+bool
+Template::isConstant(void) const
+{
+  return !usesKind(m_nodes, TemplateVar::USER, true);
+}
+
+bool
+Template::uses(TemplateVar::Kind kind) const
+{
+  return usesKind(m_nodes, kind, false);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// MessageContext
+//
+
+struct MessageContext::Parsed {
+  bool jsonTried = false;
+  nlohmann::json json;
+  bool vscpTried = false;
+  bool vscpOk    = false;
+  vscpEventEx ex;
+  bool levelsDone = false;
+  std::vector<std::pair<size_t, size_t>> levels; // Start and length of the topic levels
+};
+
+MessageContext::MessageContext(const ExtClient *client, const Message *msg) : m_client(client), m_msg(msg) {}
+
+MessageContext::~MessageContext() {}
+
+void
+MessageContext::setMessage(const Message *msg)
+{
+  m_msg = msg;
+  m_parsed.reset();
+}
+
+namespace {
+
+void
+appendUtc(std::string &out, int64_t secs, const char *fmt)
+{
+  time_t t = (time_t) secs;
+  struct tm tm;
+#ifdef _WIN32
+  gmtime_s(&tm, &t);
+#else
+  gmtime_r(&t, &tm);
+#endif
+  char buf[40];
+  strftime(buf, sizeof(buf), fmt, &tm);
+  out += buf;
+}
+
+void
+appendJsonValue(const nlohmann::json &j, std::string &out)
+{
+  if (j.is_string()) {
+    out += j.get_ref<const std::string &>();
+  }
+  else if (!j.is_null()) {
+    out += j.dump();
+  }
+}
+
+} // namespace
+
+bool
+MessageContext::value(const TemplateVar &v, std::string &out)
+{
+  const ExtClient *c = m_client;
+  const Message *m   = m_msg;
+  auto parsed        = [this]() -> Parsed & {
+    if (!m_parsed) {
+      m_parsed.reset(new Parsed());
+    }
+    return *m_parsed;
+  };
+  auto vscp = [&]() -> const vscpEventEx * {
+    if (!m) {
+      return nullptr;
+    }
+    Parsed &p = parsed();
+    if (!p.vscpTried) {
+      p.vscpTried = true;
+      p.vscpOk    = AuthManager::parseVscpEvent(m->payload, p.ex);
+    }
+    return p.vscpOk ? &p.ex : nullptr;
+  };
+  auto num = [&](uint64_t n) {
+    out += std::to_string(n);
+    return true;
+  };
+
+  switch (v.kind) {
+    case TemplateVar::CLIENTID:
+      if (!c) {
+        return false;
+      }
+      out += c->clientId;
+      return !c->clientId.empty();
+    case TemplateVar::USERNAME:
+      if (!c) {
+        return false;
+      }
+      out += c->username;
+      return !c->username.empty();
+    case TemplateVar::ADDRESS:
+      if (!c) {
+        return false;
+      }
+      out += c->address;
+      return !c->address.empty();
+    case TemplateVar::LISTENER:
+      if (!c) {
+        return false;
+      }
+      out += c->listener;
+      return !c->listener.empty();
+    case TemplateVar::PROTOCOL:
+      if (!c || !c->protocolVersion) {
+        return false;
+      }
+      out += c->protocolVersion == 5 ? "5" : (c->protocolVersion == 4 ? "3.1.1" : "3.1");
+      return true;
+    case TemplateVar::TOPIC:
+      if (!m) {
+        return false;
+      }
+      out += m->topic;
+      return true;
+    case TemplateVar::TOPIC_LEVEL: {
+      if (!m) {
+        return false;
+      }
+      Parsed &p = parsed();
+      if (!p.levelsDone) {
+        p.levelsDone = true;
+        size_t start = 0;
+        while (true) {
+          size_t slash = m->topic.find('/', start);
+          if (slash == std::string::npos) {
+            p.levels.emplace_back(start, m->topic.size() - start);
+            break;
+          }
+          p.levels.emplace_back(start, slash - start);
+          start = slash + 1;
+        }
+      }
+      if (v.index < 0 || (size_t) v.index >= p.levels.size()) {
+        return false;
+      }
+      out.append(m->topic, p.levels[v.index].first, p.levels[v.index].second);
+      return p.levels[v.index].second > 0;
+    }
+    case TemplateVar::PAYLOAD:
+      if (!m) {
+        return false;
+      }
+      out += m->payload;
+      return !m->payload.empty();
+    case TemplateVar::PAYLOADLEN:
+      return m ? num(m->payload.size()) : false;
+    case TemplateVar::QOS:
+      return m ? num(m->qos) : false;
+    case TemplateVar::RETAIN:
+      if (!m) {
+        return false;
+      }
+      out += m->retain ? "1" : "0";
+      return m->retain;
+    case TemplateVar::TIMESTAMP:
+      return num((uint64_t) time(nullptr));
+    case TemplateVar::TIMESTAMP_MS:
+      return num((uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count());
+    case TemplateVar::ISOTIME:
+      appendUtc(out, time(nullptr), "%Y-%m-%dT%H:%M:%SZ");
+      return true;
+    case TemplateVar::DATE:
+      appendUtc(out, time(nullptr), "%Y-%m-%d");
+      return true;
+    case TemplateVar::TIME:
+      appendUtc(out, time(nullptr), "%H:%M:%S");
+      return true;
+    case TemplateVar::JSON: {
+      if (!m) {
+        return false;
+      }
+      Parsed &p = parsed();
+      if (!p.jsonTried) {
+        p.jsonTried = true;
+        p.json      = nlohmann::json::parse(m->payload, nullptr, false);
+      }
+      const nlohmann::json *j = &p.json;
+      if (j->is_discarded()) {
+        return false;
+      }
+      for (auto const &key : v.path) {
+        if (j->is_object()) {
+          auto it = j->find(key);
+          if (it == j->end()) {
+            return false;
+          }
+          j = &*it;
+        }
+        else if (j->is_array() && key.find_first_not_of("0123456789") == std::string::npos) {
+          size_t i = (size_t) strtoul(key.c_str(), nullptr, 10);
+          if (i >= j->size()) {
+            return false;
+          }
+          j = &(*j)[i];
+        }
+        else {
+          return false;
+        }
+      }
+      if (j->is_null()) {
+        return false;
+      }
+      appendJsonValue(*j, out);
+      return true;
+    }
+    case TemplateVar::VSCP_CLASS: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->vscp_class) : false;
+    }
+    case TemplateVar::VSCP_TYPE: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->vscp_type) : false;
+    }
+    case TemplateVar::VSCP_GUID: {
+      const vscpEventEx *ex = vscp();
+      if (!ex) {
+        return false;
+      }
+      std::string g;
+      vscp_writeGuidArrayToString(g, ex->GUID);
+      out += g;
+      return true;
+    }
+    case TemplateVar::VSCP_NICKNAME: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->GUID[15]) : false;
+    }
+    case TemplateVar::VSCP_HEAD: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->head) : false;
+    }
+    case TemplateVar::VSCP_OBID: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->obid) : false;
+    }
+    case TemplateVar::VSCP_TIMESTAMP: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->timestamp) : false;
+    }
+    case TemplateVar::VSCP_DATETIME: {
+      const vscpEventEx *ex = vscp();
+      if (!ex || !ex->year) {
+        return false;
+      }
+      char buf[40];
+      snprintf(buf,
+               sizeof(buf),
+               "%04d-%02d-%02dT%02d:%02d:%02dZ",
+               ex->year,
+               ex->month,
+               ex->day,
+               ex->hour,
+               ex->minute,
+               ex->second);
+      out += buf;
+      return true;
+    }
+    case TemplateVar::VSCP_DATA: {
+      const vscpEventEx *ex = vscp();
+      if (!ex) {
+        return false;
+      }
+      for (uint16_t i = 0; i < ex->sizeData && i < VSCP_MAX_DATA; i++) {
+        if (i) {
+          out += ',';
+        }
+        out += std::to_string(ex->data[i]);
+      }
+      return ex->sizeData > 0;
+    }
+    case TemplateVar::VSCP_SIZEDATA: {
+      const vscpEventEx *ex = vscp();
+      return ex ? num(ex->sizeData) : false;
+    }
+    case TemplateVar::VSCP_VALUE: {
+      const vscpEventEx *ex = vscp();
+      double d = 0;
+      if (!ex || !vscp_getMeasurementAsDoubleEx(&d, ex)) {
+        return false;
+      }
+      char buf[40];
+      snprintf(buf, sizeof(buf), "%.10g", d);
+      out += buf;
+      return true;
+    }
+    case TemplateVar::VSCP_UNIT: {
+      const vscpEventEx *ex = vscp();
+      int n = (ex && vscp_isMeasurementEx(ex)) ? vscp_getMeasurementUnitEx(ex) : -1;
+      return n < 0 ? false : num((uint64_t) n);
+    }
+    case TemplateVar::VSCP_SENSORINDEX: {
+      const vscpEventEx *ex = vscp();
+      int n = (ex && vscp_isMeasurementEx(ex)) ? vscp_getMeasurementSensorIndexEx(ex) : -1;
+      return n < 0 ? false : num((uint64_t) n);
+    }
+    case TemplateVar::ENV: {
+      const char *e = getenv(v.name.c_str());
+      if (!e) {
+        return false;
+      }
+      out += e;
+      return *e != 0;
+    }
+    case TemplateVar::USER: {
+      std::string val;
+      if (!TemplateVariables::instance().get(v.name, val)) {
+        return false;
+      }
+      out += val;
+      return !val.empty();
+    }
+  }
+  return false;
+}
+
+} // namespace vscpbroker

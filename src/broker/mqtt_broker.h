@@ -92,25 +92,6 @@ struct ListenerSettings {
   AuthManager *auth           = nullptr; // Users and ACLs of this listener (null: the broker's)
 };
 
-/// A message as routed by the broker
-struct Message {
-  std::string topic;
-  std::string payload;
-  uint8_t qos   = 0;
-  bool retain   = false;
-  // MQTT 5 properties forwarded with the message
-  std::optional<uint8_t> payloadFormat;
-  std::optional<std::string> contentType;
-  std::optional<std::string> responseTopic;
-  std::optional<std::string> correlationData;
-  std::vector<std::pair<std::string, std::string>> userProperties;
-  int64_t expiresAt = 0;      // Unix time, 0: never
-  std::string originClientId; // For No Local
-  std::string originBridge;   // Set for messages coming from a bridge
-};
-
-using MessagePtr = std::shared_ptr<const Message>;
-
 /// The network side of a connection
 class ClientLink {
 public:
@@ -161,6 +142,8 @@ public:
 
   /// Publish a message into the broker (bridges, the daemon). Thread safe through post().
   void publish(const Message &msg);
+  /// Publish to one client only (no retain). Broker thread.
+  bool publishToClient(const std::string &clientId, const Message &msg);
 
   /// Run fn on the broker thread at the next processPosted() (thread safe)
   void post(std::function<void()> fn);
@@ -184,6 +167,8 @@ public:
 
   /// Disconnect the clients of a user (dynamic security). Broker thread.
   size_t disconnectUser(const std::string &username, uint8_t reason = 0x98);
+  /// Disconnect a client by its client id (plugins; "" for all). Broker thread.
+  size_t disconnectClient(const std::string &clientId, uint8_t reason = 0x98);
 
   /*!
     Messages to "$CONTROL/..." topics go to this handler (dynamic security)
@@ -295,6 +280,8 @@ public:
     std::optional<ConnectPacket> pendingConnect;
     BrokerUserPtr scramUser;
     bool reauthenticating     = false;
+    bool extAuth              = false;  // authMethod is an extension's (not SCRAM)
+    std::string address;                // The link's remote address, kept for the hooks
   };
 
 private:
@@ -310,6 +297,11 @@ private:
   void continueConnect(Connection *c, ConnectPacket &pkt, const AuthResult &auth, const std::string &username, const Properties &authProps);
   AuthManager &authOf(const Connection *c) { return (c->listener && c->listener->auth) ? *c->listener->auth : m_auth; }
   AuthManager &authOf(const Session *s) { return s->auth ? *s->auth : m_auth; }
+  /// The client as the extension hooks see it
+  ExtClient extClient(const Connection *c, const std::string &clientId, const std::string &username) const;
+  ExtClient extClient(const Session *s) const;
+  /// Extended authentication with an extension's method (CONNECT and AUTH)
+  void extendedAuthStep(Connection *c, bool start, const std::string &method, const std::string &dataIn);
 
   void sendConnackError(Connection *c, uint8_t version, uint8_t reason, const std::string &text);
   void protocolClose(Connection *c, uint8_t reason, const std::string &text);

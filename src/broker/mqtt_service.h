@@ -38,12 +38,15 @@
 #include "mqtt_broker.h"
 #include "mqtt_dynsec.h"
 #include "mqtt_ext.h"
+#include "mqtt_rewrite.h"
 #include "mqtt_server.h"
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -105,11 +108,28 @@ public:
   Broker *broker(void) { return m_broker.get(); }
   AuthManager &auth(void) { return m_auth; }
   DynamicSecurity *dynamicSecurity(void) { return m_dynsec.get(); }
+  /// The extensions in their order (dynamic security, rewrite rules, plugins)
+  const std::vector<AuthExtensionPtr> &extensions(void) const { return m_extensions; }
+
+  /// The answer to a $CONTROL/broker/v1 request (listPlugins, listListeners)
+  std::string brokerControl(const std::string &payload) const;
   const std::vector<std::unique_ptr<Bridge>> &bridges(void) const { return m_bridges; }
   const BrokerSettings &settings(void) const { return m_settings; }
 
 private:
   void tickHook(void);
+  /// A message to a $CONTROL/... topic. Broker thread.
+  void handleControl(const BrokerUserPtr &user,
+                     const std::string &username,
+                     const std::string &clientId,
+                     const std::string &topic,
+                     const std::string &payload);
+  bool controlAllowed(const BrokerUser *user,
+                      const std::string &username,
+                      const std::string &clientId,
+                      const std::string &topic) const;
+  /// The variables of the configuration into TemplateVariables
+  void applyVariables(void);
   bool loadAuth(const nlohmann::json &primary,
                 const nlohmann::json &fallback,
                 const nlohmann::json &remoteUsers,
@@ -137,12 +157,19 @@ private:
   std::string m_dynsecFile, m_dynsecAdminUser, m_dynsecAdminPassword;
   std::shared_ptr<DynamicSecurity> m_dynsec;
   struct PluginConfig {
+    std::string type = "vscp"; // "vscp" or "mosquitto"
     std::string path;
     std::map<std::string, std::string> options;
     uint32_t rights = RIGHTS_USER;
+    unsigned hooks  = HOOK_ALL;
   };
   std::vector<PluginConfig> m_pluginConfigs;
   std::vector<AuthExtensionPtr> m_extensions;
+  std::shared_ptr<Rewriter> m_rewriter;      // Built by configure, so reload can replace it
+  std::map<std::string, std::string> m_variables;
+  std::set<std::string> m_appliedVariables;  // Set by applyVariables (removed on the next)
+  std::atomic<bool> m_controlApi{ false };   // $CONTROL/broker/v1 (read on the broker thread)
+  int64_t m_lastTick = 0;
 
   bool m_persistence = false;
   std::string m_persistenceFile;
