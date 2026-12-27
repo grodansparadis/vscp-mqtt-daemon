@@ -27,7 +27,20 @@ if(NOT WIN32)
         HINTS /opt/homebrew/include /usr/local/include)
     find_path(MOSQUITTO_CLIENT_INCLUDE_DIR mosquitto.h
         HINTS /opt/homebrew/include /usr/local/include)
-    if(MOSQUITTO_PLUGIN_INCLUDE_DIR AND MOSQUITTO_CLIENT_INCLUDE_DIR)
+    # Only Mosquitto 2.0 headers: the broker loads plugins made for 2.0, and
+    # 2.1's headers need more (cJSON) and describe broker functions it lacks
+    set(_mosq_minor "")
+    if(MOSQUITTO_CLIENT_INCLUDE_DIR AND EXISTS "${MOSQUITTO_CLIENT_INCLUDE_DIR}/mosquitto.h")
+        file(STRINGS "${MOSQUITTO_CLIENT_INCLUDE_DIR}/mosquitto.h" _mosq_lines
+             REGEX "^#define LIBMOSQUITTO_(MAJOR|MINOR) ")
+        string(REGEX MATCH "MAJOR ([0-9]+)" _m "${_mosq_lines}")
+        set(_mosq_major "${CMAKE_MATCH_1}")
+        string(REGEX MATCH "MINOR ([0-9]+)" _m "${_mosq_lines}")
+        set(_mosq_minor "${CMAKE_MATCH_1}")
+    endif()
+    if(MOSQUITTO_PLUGIN_INCLUDE_DIR AND MOSQUITTO_CLIENT_INCLUDE_DIR AND NOT (_mosq_major STREQUAL "2" AND _mosq_minor STREQUAL "0"))
+        message(STATUS "Mosquitto headers are not version 2.0 (${_mosq_major}.${_mosq_minor}): example_mosquitto is not built")
+    elseif(MOSQUITTO_PLUGIN_INCLUDE_DIR AND MOSQUITTO_CLIENT_INCLUDE_DIR)
         add_library(example_mosquitto MODULE plugins/example_mosquitto.c)
         target_include_directories(example_mosquitto PRIVATE ${MOSQUITTO_PLUGIN_INCLUDE_DIR} ${MOSQUITTO_CLIENT_INCLUDE_DIR})
         set_target_properties(example_mosquitto PROPERTIES PREFIX "" C_STANDARD 99)
