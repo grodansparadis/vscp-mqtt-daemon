@@ -78,6 +78,52 @@ TEST_F(BrokerTest, PublishSubscribeQos0)
   EXPECT_FALSE(sub.nextPublish(p));
 }
 
+TEST_F(BrokerTest, SlowSubscriberDropsQos0)
+{
+  Client sub(*broker, &listener);
+  Client pub(*broker, &listener);
+  ASSERT_EQ(sub.connect("sub"), 0);
+  ASSERT_EQ(pub.connect("pub"), 0);
+  sub.subscribe("t", 1);
+  PublishPacket p;
+
+  // max-queued-messages (1000) packets still waiting: QoS 0 is dropped
+  sub.link().backlog = 1000;
+  pub.publish("t", "dropped");
+  EXPECT_FALSE(sub.nextPublish(p));
+  EXPECT_EQ(broker->stats().publishDropped, 1u);
+
+  // QoS 1 is limited by the in-flight window and the queue instead
+  pub.publish("t", "kept", 1);
+  ASSERT_TRUE(sub.nextPublish(p));
+  EXPECT_EQ(p.payload, "kept");
+  sub.ack(PUBACK, p.packetId);
+
+  // Room again
+  sub.link().backlog = 999;
+  pub.publish("t", "sent");
+  ASSERT_TRUE(sub.nextPublish(p));
+  EXPECT_EQ(p.payload, "sent");
+  EXPECT_EQ(broker->stats().publishDropped, 1u);
+}
+
+TEST_F(BrokerTest, SlowSubscriberNoLimits)
+{
+  settings.maxQueuedMessages = 0;
+  settings.maxQueuedBytes    = 0;
+  make();
+  Client sub(*broker, &listener);
+  Client pub(*broker, &listener);
+  ASSERT_EQ(sub.connect("sub"), 0);
+  ASSERT_EQ(pub.connect("pub"), 0);
+  sub.subscribe("t");
+  sub.link().backlog = 1000000;
+  pub.publish("t", "m");
+  PublishPacket p;
+  ASSERT_TRUE(sub.nextPublish(p));
+  EXPECT_EQ(broker->stats().publishDropped, 0u);
+}
+
 TEST_F(BrokerTest, Qos1Flow)
 {
   Client sub(*broker, &listener);

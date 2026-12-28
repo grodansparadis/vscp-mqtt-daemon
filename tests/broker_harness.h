@@ -34,6 +34,12 @@ public:
   void close(void) override { closed = true; }
   std::string remoteAddress(void) const override { return addr; }
   std::string certificateIdentity(void) const override { return identity; }
+  size_t backlog = 0; // Packets a test pretends are still waiting to be sent
+  bool backlogFull(size_t maxPackets, size_t maxBytes) override
+  {
+    (void) maxBytes;
+    return maxPackets && backlog >= maxPackets;
+  }
 };
 
 struct Clock {

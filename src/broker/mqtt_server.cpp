@@ -61,6 +61,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <sstream>
 
@@ -346,6 +347,8 @@ struct MqttServer::Conn : public ClientLink {
   std::string httpBuf;
   std::string wsIn;
   std::string out;
+  uint64_t flushed = 0;              // Bytes sent so far
+  std::deque<uint64_t> packetEnds;   // Where each packet in out ends (as flushed + offset)
   bool closeAfterFlush = false;
   bool dead            = false;
   bool sslWantsWrite   = false;
@@ -370,10 +373,25 @@ struct MqttServer::Conn : public ClientLink {
       return;
     }
     out += wsMode ? wsFrame(2, bytes) : bytes;
+    packetEnds.push_back(flushed + out.size());
     if (out.size() > MAX_OUT_BUFFER) {
       spdlog::warn("MQTT broker: {} does not read, connection dropped", remote);
       dead = true;
     }
+  }
+
+  bool backlogFull(size_t maxPackets, size_t maxBytes) override
+  {
+    auto full = [&]() {
+      return (maxPackets && packetEnds.size() >= maxPackets) || (maxBytes && out.size() >= maxBytes);
+    };
+    if (!full()) {
+      return false;
+    }
+    if (!dead) {
+      server->flush(this); // Messages are normally sent once per loop: try now
+    }
+    return full();
   }
 
   void close(void) override
@@ -1056,6 +1074,10 @@ MqttServer::flush(Conn *c)
       }
     }
     c->out.erase(0, (size_t) n);
+    c->flushed += (uint64_t) n;
+    while (!c->packetEnds.empty() && c->packetEnds.front() <= c->flushed) {
+      c->packetEnds.pop_front();
+    }
   }
 }
 

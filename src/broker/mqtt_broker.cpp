@@ -1071,6 +1071,13 @@ Broker::deliverTo(Session *s, const MessagePtr &original, uint8_t qos, bool reta
   bool online   = c && c->connected && !c->closing;
   if (online && s->queue.empty()) {
     if (qos == 0) {
+      // A client that reads slower than messages come: drop QoS 0 messages
+      // instead of letting its send buffer grow (Mosquitto does the same)
+      if ((m_settings.maxQueuedMessages || m_settings.maxQueuedBytes) &&
+          c->link->backlogFull(m_settings.maxQueuedMessages, m_settings.maxQueuedBytes)) {
+        m_stats.publishDropped++;
+        return;
+      }
       sendPublish(s, msg, 0, retain, subIds, 0, false);
       return;
     }

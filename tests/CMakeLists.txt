@@ -105,3 +105,11 @@ if(MOSQUITTO_PUB AND MOSQUITTO_SUB AND Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/interop.py $<TARGET_FILE:mqttvscpd>)
     set_tests_properties(broker-interop PROPERTIES TIMEOUT 300)
 endif()
+
+# mqtt-bench: a load test tool (not run by ctest), POSIX only
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    add_executable(mqtt-bench bench/mqtt_bench.c)
+    target_include_directories(mqtt-bench PRIVATE ${MQTTVSCPD_MOSQUITTO_INCLUDE_DIR})
+    target_link_libraries(mqtt-bench PRIVATE ${MQTTVSCPD_MOSQUITTO_LIBRARY} Threads::Threads m)
+endif()

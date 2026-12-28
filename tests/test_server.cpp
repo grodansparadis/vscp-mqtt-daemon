@@ -24,6 +24,7 @@ typedef int sock_t;
 
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <thread>
 
 using namespace vscpbroker;
@@ -31,9 +32,12 @@ using namespace vscpbroker;
 namespace {
 
 sock_t
-connectTo(uint16_t port)
+connectTo(uint16_t port, int rcvbuf = 0)
 {
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (rcvbuf) {
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *) &rcvbuf, sizeof(rcvbuf));
+  }
   struct sockaddr_in a;
   memset(&a, 0, sizeof(a));
   a.sin_family      = AF_INET;
@@ -103,6 +107,60 @@ wsClientFrame(const std::string &payload)
   return f;
 }
 
+// Subscribe to filter with QoS 0 and wait for the SUBACK
+void
+subscribeTo(sock_t s, const std::string &filter)
+{
+  SubscribePacket sp;
+  sp.packetId = 1;
+  SubscriptionRequest r;
+  r.filter = filter;
+  sp.topics.push_back(r);
+  sendAll(s, encodeSubscribe(MQTT_V311, sp));
+  std::string suback = recvSome(s, 5);
+  ASSERT_EQ((uint8_t) suback[0], 0x90);
+}
+
+// Read publishes until one on topic "s/last" comes: the number on "s/n"
+size_t
+countUntilLast(sock_t s, bool &gotLast)
+{
+  FrameDecoder d;
+  size_t n = 0;
+  gotLast  = false;
+  char buf[65536];
+  while (!gotLast) {
+    int r = (int) recv(s, buf, sizeof(buf), 0);
+    if (r <= 0) {
+      break;
+    }
+    d.append(buf, (size_t) r);
+    RawPacket raw;
+    while (d.next(raw) == FrameDecoder::PACKET) {
+      PublishPacket in;
+      DecodeError err;
+      if (raw.type == PUBLISH && decodePublish(raw, MQTT_V311, in, err)) {
+        if (in.topic == "s/last") {
+          gotLast = true;
+        }
+        else {
+          n++;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+std::string
+qos0(const std::string &topic, size_t size)
+{
+  PublishPacket p;
+  p.topic   = topic;
+  p.payload = std::string(size, 'x');
+  return encodePublish(MQTT_V311, p);
+}
+
 class ServerTest : public ::testing::Test {
 protected:
   void SetUp() override
@@ -130,6 +188,28 @@ protected:
   }
 
   void TearDown() override { server->stop(); }
+
+  // The broker's statistics, read on its own thread
+  BrokerStats stats(void)
+  {
+    auto pr = std::make_shared<std::promise<BrokerStats>>();
+    auto f  = pr->get_future();
+    Broker *b = broker.get();
+    broker->post([pr, b]() { pr->set_value(b->stats()); });
+    if (f.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      ADD_FAILURE() << "broker thread did not answer";
+      return BrokerStats();
+    }
+    return f.get();
+  }
+
+  // PINGREQ, then wait for PINGRESP: everything sent before was handled
+  void sync(sock_t s)
+  {
+    sendAll(s, std::string("\xC0\x00", 2));
+    std::string r = recvSome(s, 2);
+    ASSERT_EQ(r, std::string("\xD0\x00", 2));
+  }
 
   BrokerSettings settings;
   AuthManager auth;
@@ -237,4 +317,77 @@ TEST_F(ServerTest, ShutdownTellsClients)
   int n = (int) recv(s, b, sizeof(b), 0);
   EXPECT_LE(n, 0); // 3.1.1: closed without a DISCONNECT
   CLOSESOCK(s);
+}
+
+// A subscriber that does not read gets max-queued-messages QoS 0 messages
+// waiting, not all of them (they were kept up to 64 MB before). It stays
+// connected and gets new messages when it reads again.
+TEST_F(ServerTest, SlowSubscriberQos0IsBounded)
+{
+  uint16_t port = server->boundPort(0);
+  sock_t sub    = connectTo(port, 4096);
+  sock_t pub    = connectTo(port);
+  sendAll(sub, connectPacket("slow"));
+  ASSERT_EQ(recvSome(sub, 4).size(), 4u);
+  subscribeTo(sub, "s/#");
+  sendAll(pub, connectPacket("pub"));
+  ASSERT_EQ(recvSome(pub, 4).size(), 4u);
+
+  const size_t total = 20000; // 20 MB
+  std::string batch;
+  for (size_t i = 0; i < 100; i++) {
+    batch += qos0("s/n", 1000);
+  }
+  for (size_t i = 0; i < total / 100; i++) {
+    sendAll(pub, batch);
+  }
+  sync(pub);
+  BrokerStats st = stats();
+  EXPECT_GT(st.publishDropped, 0u);
+
+  sendAll(pub, qos0("s/last", 1)); // May be dropped too: send until it comes
+  bool gotLast = false;
+  size_t got   = 0;
+  for (int i = 0; i < 5 && !gotLast; i++) {
+    got += countUntilLast(sub, gotLast);
+    if (!gotLast) {
+      sendAll(pub, qos0("s/last", 1));
+    }
+  }
+  EXPECT_TRUE(gotLast) << "the subscriber was not kept";
+  EXPECT_LT(got, total);
+  EXPECT_GE(got, 1000u); // The queue limit, plus what the socket buffers held
+  EXPECT_EQ(got + st.publishDropped, total + 0u) << "every message is sent or counted as dropped";
+  CLOSESOCK(sub);
+  CLOSESOCK(pub);
+}
+
+// More messages at once than max-queued-messages, to a subscriber that
+// reads: none are dropped, the broker sends what waits before it drops
+TEST_F(ServerTest, BurstToReadingSubscriberIsNotDropped)
+{
+  uint16_t port = server->boundPort(0);
+  sock_t sub    = connectTo(port);
+  sock_t pub    = connectTo(port);
+  sendAll(sub, connectPacket("fast"));
+  ASSERT_EQ(recvSome(sub, 4).size(), 4u);
+  subscribeTo(sub, "s/#");
+  sendAll(pub, connectPacket("pub"));
+  ASSERT_EQ(recvSome(pub, 4).size(), 4u);
+
+  bool gotLast = false;
+  size_t got   = 0;
+  std::thread reader([&]() { got = countUntilLast(sub, gotLast); });
+  std::string burst;
+  for (size_t i = 0; i < 3000; i++) {
+    burst += qos0("s/n", 50);
+  }
+  burst += qos0("s/last", 1);
+  sendAll(pub, burst);
+  reader.join();
+  EXPECT_TRUE(gotLast);
+  EXPECT_EQ(got, 3000u);
+  EXPECT_EQ(stats().publishDropped, 0u);
+  CLOSESOCK(sub);
+  CLOSESOCK(pub);
 }

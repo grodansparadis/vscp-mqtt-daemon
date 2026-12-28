@@ -102,6 +102,17 @@ public:
   virtual std::string remoteAddress(void) const = 0;
   /// TLS: the client certificate's identity ("" without one)
   virtual std::string certificateIdentity(void) const { return ""; }
+  /*!
+    True when at least maxPackets packets, or maxBytes bytes, are still
+    waiting to be sent to the client after trying to send them now (0: no
+    limit). QoS 0 messages to the client are dropped then, as Mosquitto does.
+  */
+  virtual bool backlogFull(size_t maxPackets, size_t maxBytes)
+  {
+    (void) maxPackets;
+    (void) maxBytes;
+    return false;
+  }
 };
 
 struct BrokerStats {

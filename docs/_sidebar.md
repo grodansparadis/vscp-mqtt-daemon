@@ -13,6 +13,7 @@
 * Internal MQTT broker
   * [The internal MQTT broker](internal_mqtt_broker.md)
   * [Internal MQTT broker: examples](internal_mqtt_broker_examples.md)
+  * [Internal MQTT broker: capacity](internal_mqtt_broker_performance.md)
 
 * Subscribing
   * [Server subscriptions](subscribe_server.md)

@@ -93,7 +93,7 @@ All keys are optional, except `enable` to turn the broker on.
 | max-packet-size | 0 | Largest MQTT packet in bytes (0: the protocol limit, 256 MB). |
 | message-size-limit | 0 | Largest payload in bytes (0: no limit). |
 | max-inflight-messages | 20 | QoS 1 and 2 messages on their way to a client at the same time. |
-| max-queued-messages | 1000 | Messages kept for a client that is offline or busy (0: no limit). |
+| max-queued-messages | 1000 | Messages kept for a client that is offline or busy (0: no limit). For a connected client that reads slower than messages come, QoS 0 messages are dropped when this many are waiting to be sent, as in Mosquitto (see [capacity](internal_mqtt_broker_performance.md#when-subscribers-can-not-keep-up)). |
 | max-queued-bytes | 0 | The same as bytes (0: no limit). |
 | queue-qos0-messages | false | Keep QoS 0 messages for offline persistent clients too. |
 | max-qos | 2 | Highest QoS the broker grants. |
@@ -625,6 +625,10 @@ mosquitto_sub -h localhost -u admin -P secret -t 'vscp/#' -v
 mosquitto_pub -h localhost -u admin -P secret -t vscp/test -m hello
 mosquitto_sub -h localhost -p 8883 --cafile ca.crt -u admin -P secret -t '#' -v
 ```
+
+## Capacity
+
+The broker handles all clients in one thread. On a 2012 desktop CPU it moved about 100 000 – 130 000 small QoS 0 messages a second from one client to another, 75 000 with QoS 1, and 450 000 or more deliveries a second to many subscribers: 1.5 to 5 times what Mosquitto 2.0 did on the same machine. [Internal MQTT broker: capacity](internal_mqtt_broker_performance.md) has the measurements, what happens when subscribers can not keep up, and the load tool `mqtt-bench` to measure it yourself.
 
 ## Compared with Mosquitto
 
