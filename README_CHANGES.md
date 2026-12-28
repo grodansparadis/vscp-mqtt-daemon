@@ -7,6 +7,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+## v26.12.177 - 2026-12-28
+
 - Broker: a subscriber that reads slower than messages come no longer makes the daemon keep QoS 0 messages for it up to 64 MB (with seconds of delay): when `max-queued-messages` (1000) messages, or `max-queued-bytes`, wait to be sent to it, more QoS 0 messages for it are dropped and counted in `$SYS/broker/publish/messages/dropped`, as Mosquitto does. Under overload the daemon used 26 MB instead of more than 200 MB
 - Docs: docs/internal_mqtt_broker_performance.md, the broker's capacity (measured, and compared with Mosquitto), and the load tool `mqtt-bench` (tests/bench, built with the tests)
 ## v26.12.171 - 2026-12-27
