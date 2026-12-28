@@ -6,6 +6,8 @@
 
 ![](./docs/images/vscp-mqtt-daemon.jpeg)
 
+**Documentation:** <https://grodansparadis.github.io/vscp-mqtt-daemon/>
+
 There are currently two daemons (servers) for the VSCP protocol. The VSCP MQTT daemon (**vscp-mqtt-daemon**) and the [VSCP tcp/ip daemon (vscp-tcpip-daemon)](https://github.com/grodansparadis/vscp-tcpip-daemon). They manily differ in the way they expose VSCP events.
 
 The **vscp-mqtt-daemon** is oriented around the MQTT protocol. It can be used to connect different VSCP transports semlessly to a MQTT server or to many MQTT servers and get data from a MQTT server. It support all level I and level II drivers. It can also be the MQTT broker: an optional [internal MQTT broker](docs/internal_mqtt_broker.md) (MQTT 3.1, 3.1.1 and 5, TLS, WebSockets, users, ACLs, bridges and persistence) lets the daemon, its drivers and other MQTT clients work without a separate broker such as Mosquitto
