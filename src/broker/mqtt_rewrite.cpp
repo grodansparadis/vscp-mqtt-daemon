@@ -27,6 +27,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
+// Rewrite rules: an extension that changes or drops messages by topic,
+// client identifier and user name, configured in the "rewrite" array of
+// the broker configuration. Rules with direction "in" see each message a
+// client publishes, rules with direction "out" each copy sent to a
+// subscriber. New topics and payloads are built with the broker's
+// templates (see mqtt_template.h).
+//
 #include "mqtt_rewrite.h"
 #include "mqtt_topic.h"
 
@@ -36,6 +43,19 @@ namespace vscpbroker {
 
 namespace {
 
+/*!
+  Longest client identifier or user name a rule's regular expression is run
+  on. The client chooses both (up to 65535 bytes), and the libstdc++ regex
+  engine recurses once per character: a pattern such as ".*x" overflows an
+  8 MB thread stack at 16000-32000 characters and crashes the daemon.
+*/
+const size_t MAX_REGEX_SUBJECT = 1024;
+
+/*!
+  Compile the template under key in a rule, if the rule has one.
+  @return false (error filled in) if the value is not a string or the
+          template does not compile; true if absent or compiled
+*/
 bool
 compileTemplate(const nlohmann::json &j, const char *key, TemplatePtr &t, std::string &error)
 {
@@ -55,6 +75,12 @@ compileTemplate(const nlohmann::json &j, const char *key, TemplatePtr &t, std::s
   return true;
 }
 
+/*!
+  Compile the ECMAScript regular expression under key in a rule, if the rule
+  has one.
+  @return false (error filled in) if the value is not a string or not a
+          valid expression; true if absent or compiled
+*/
 bool
 compileRegex(const nlohmann::json &j, const char *key, std::optional<std::regex> &re, std::string &error)
 {
@@ -77,6 +103,15 @@ compileRegex(const nlohmann::json &j, const char *key, std::optional<std::regex>
 
 } // namespace
 
+/*!
+  Load the rules from the configuration. Every rule is checked in full
+  before it is accepted, and the first error stops the load, so a typing
+  error in one rule can not silently disable it. A rule that would change
+  nothing is refused for the same reason.
+  @param rules The "rewrite" array (null for no rules)
+  @param error Receives a description of the first error
+  @return true if all rules were loaded
+*/
 bool
 Rewriter::configure(const nlohmann::json &rules, std::string &error)
 {
@@ -141,24 +176,36 @@ Rewriter::configure(const nlohmann::json &rules, std::string &error)
   return true;
 }
 
+/// The extension hooks needed: in, out or both, depending on the rules loaded
 unsigned
 Rewriter::hooks(void) const
 {
   return (m_hasIn ? HOOK_MESSAGE_IN : 0) | (m_hasOut ? HOOK_MESSAGE_OUT : 0);
 }
 
+/// Hook for a message received from a client
 ExtDecision
 Rewriter::messageIn(const ExtClient &client, ExtMessage &msg)
 {
   return apply(false, client, msg);
 }
 
+/// Hook for a message about to be sent to a subscriber (receiver)
 ExtDecision
 Rewriter::messageOut(const ExtClient &receiver, ExtMessage &msg)
 {
   return apply(true, receiver, msg);
 }
 
+/*!
+  Apply the rules of one direction to a message, in configuration order.
+  Every matching rule is applied, each to the result of the one before,
+  until a rule with "last" matches.
+  @param out True for the outgoing rules
+  @param client The publisher (in) or the receiver (out)
+  @param msg The message; changed in place
+  @return EXT_DENY to drop the message, EXT_DEFER to let it continue
+*/
 ExtDecision
 Rewriter::apply(bool out, const ExtClient &client, ExtMessage &msg)
 {
@@ -166,6 +213,14 @@ Rewriter::apply(bool out, const ExtClient &client, ExtMessage &msg)
   for (auto const &r : m_rules) {
     if (r.out != out || !topicMatches(r.filter, msg.topic())) {
       continue;
+    }
+    // A value too long to match safely fails closed: the message is dropped,
+    // so a long identifier can not be used to slip past a "drop" rule
+    if ((r.clientId && client.clientId.size() > MAX_REGEX_SUBJECT) ||
+        (r.username && client.username.size() > MAX_REGEX_SUBJECT)) {
+      spdlog::debug("MQTT broker: rewrite of {} dropped, client identifier or user name too long to match",
+                    msg.topic());
+      return EXT_DENY;
     }
     if (r.clientId && !std::regex_search(client.clientId, *r.clientId)) {
       continue;

@@ -92,9 +92,11 @@ TEST(Auth, RemoteUsersArgon2)
   EXPECT_FALSE(r.ok);
   EXPECT_EQ(r.reason, 0x86);
 
+  // A refused address gives the same reason code as a wrong password, so a
+  // client can not tell that the user exists
   r = am.authenticate(std::string("admin"), std::string("secret"), "10.0.0.5");
   EXPECT_FALSE(r.ok);
-  EXPECT_EQ(r.reason, 0x87);
+  EXPECT_EQ(r.reason, 0x86);
 
   r = am.authenticate(std::string("nobody"), std::string("x"), "127.0.0.1");
   EXPECT_FALSE(r.ok);

@@ -80,7 +80,9 @@ extern uint8_t *__vscp_key; // (256 bits)
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 // receive_event_callback
 //
-// Event received from MQTT client
+// Event received from MQTT client: written to the driver (CanalBlockingSend
+// or CanalSend for level I, VSCPWrite for level II). The device mutex keeps
+// the driver from being closed by the device thread meanwhile.
 //
 
 static void
@@ -121,7 +123,7 @@ receive_event_callback(vscpEvent &ev, void *pobj)
       spdlog::trace("receive_event_callback: Using CanalBlockingSend to send event.");
       if (CANAL_ERROR_SUCCESS != (rv = pDeviceItem->m_proc_CanalBlockingSend(pDeviceItem->m_openHandle, &msg, 300))) {
         spdlog::error(
-          "driver: {}: receive_event_callback - Failed to send event (m_proc_CanalBlockingSend) rv={1}",
+          "driver: {}: receive_event_callback - Failed to send event (m_proc_CanalBlockingSend) rv={}",
           pDeviceItem->m_strName.c_str(),
           rv);
       }
@@ -129,7 +131,7 @@ receive_event_callback(vscpEvent &ev, void *pobj)
     else {
       spdlog::trace("receive_event_callback: Using CanalSend to send event.");
       if (CANAL_ERROR_SUCCESS != (rv = pDeviceItem->m_proc_CanalSend(pDeviceItem->m_openHandle, &msg))) {
-        spdlog::error("driver: {}: receive_event_callback - Failed to send event (m_proc_CanalSend) rv={1}",
+        spdlog::error("driver: {}: receive_event_callback - Failed to send event (m_proc_CanalSend) rv={}",
                                      pDeviceItem->m_strName.c_str(),
                                      rv);
       }
@@ -154,6 +156,7 @@ receive_event_callback(vscpEvent &ev, void *pobj)
 
 
 #ifdef WIN32
+// Windows replacement for usleep()
 static void
 usleep(__int64 usec)
 {
@@ -172,10 +175,13 @@ usleep(__int64 usec)
 ///////////////////////////////////////////////////////////////////////////////
 // deviceThread
 //
-// New behaviour
-// =============
-// subscribe to MQTT channel topic_subscribe
-// publish to MQTT channel topic_publish
+// The thread of one driver. It loads the driver library, opens it, connects
+// the driver's MQTT client and subscribes to its topics, then moves events:
+// from the driver to MQTT (published), and from MQTT to the driver (through
+// receive_event_callback). It closes the driver and unloads the library
+// when the driver is asked to stop.
+//
+// pData is the driver's CDeviceItem.
 //
 
 void *
@@ -217,6 +223,7 @@ deviceThread(void *pData)
     if (dlsym_error) {
       // Free the library
       spdlog::critical("Devicethread: {} : Unable to get dl entry for CanalOpen.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 
@@ -683,6 +690,7 @@ deviceThread(void *pData)
     if (nullptr == (pDeviceItem->m_proc_VSCPOpen = (LPFNDLL_VSCPOPEN) dlsym(hdll, "VSCPOpen"))) {
       // Free the library
       spdlog::error("{}: Unable to get dl entry for VSCPOpen.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 
@@ -691,6 +699,7 @@ deviceThread(void *pData)
     if (nullptr == (pDeviceItem->m_proc_VSCPClose = (LPFNDLL_VSCPCLOSE) dlsym(hdll, "VSCPClose"))) {
       // Free the library
       spdlog::error("{}: Unable to get dl entry for VSCPClose.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 
@@ -699,6 +708,7 @@ deviceThread(void *pData)
     if (nullptr == (pDeviceItem->m_proc_VSCPWrite = (LPFNDLL_VSCPWRITE) dlsym(hdll, "VSCPWrite"))) {
       // Free the library
       spdlog::error("{}: Unable to get dl entry for VSCPWrite.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 
@@ -707,6 +717,7 @@ deviceThread(void *pData)
     if (nullptr == (pDeviceItem->m_proc_VSCPRead = (LPFNDLL_VSCPREAD) dlsym(hdll, "VSCPRead"))) {
       // Free the library
       spdlog::error("{}: Unable to get dl entry for VSCPBlockingReceive.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 
@@ -715,6 +726,7 @@ deviceThread(void *pData)
     if (nullptr == (pDeviceItem->m_proc_VSCPGetVersion = (LPFNDLL_VSCPGETVERSION) dlsym(hdll, "VSCPGetVersion"))) {
       // Free the library
       spdlog::error("{}: Unable to get dl entry for VSCPGetVersion.", pDeviceItem->m_strName);
+      dlclose(hdll);
       return NULL;
     }
 

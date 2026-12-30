@@ -163,6 +163,14 @@ private:
   std::shared_ptr<Message> m_copy;
 };
 
+/*!
+  Base of everything that can take part in the broker's decisions: dynamic
+  security, the rewrite rules, VSCP plugins and Mosquitto plugins. Each
+  method has a default that defers (or does nothing), so an extension
+  overrides only what it handles. Extensions are asked in order; the first
+  that allows or denies decides. All methods are called in the broker's
+  network thread.
+*/
 class AuthExtension {
 public:
   virtual ~AuthExtension() {}

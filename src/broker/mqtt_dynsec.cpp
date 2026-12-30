@@ -24,7 +24,23 @@
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
 
+// Built-in dynamic security, compatible with Mosquitto's dynamic security
+// plugin: the same JSON file format and the same commands on
+// $CONTROL/dynamic-security/v1, so mosquitto_ctrl can manage it.
+//
+// Clients (users with a password) get roles directly and through groups.
+// A role is a list of ACLs (publishClientSend, publishClientReceive,
+// subscribe/unsubscribe Literal/Pattern) with priorities. A topic check
+// walks the roles from the highest priority down and the first matching
+// ACL decides; with no match the default access applies. Clients also
+// have VSCP rights (an extension of the file format) for the VSCP checks.
+//
+// Every public function takes the (recursive) mutex, as the broker thread
+// and control commands use the data together.
+//
 #include "mqtt_dynsec.h"
 #include "mqtt_crypto.h"
 #include "mqtt_topic.h"
@@ -47,6 +63,7 @@ namespace {
 const char *const ACL_TYPES[] = { "publishClientSend", "publishClientReceive", "subscribeLiteral",
                                   "subscribePattern",  "unsubscribeLiteral",   "unsubscribePattern" };
 
+/// True for one of the six ACL types
 bool
 validAclType(const std::string &t)
 {
@@ -58,6 +75,7 @@ validAclType(const std::string &t)
   return false;
 }
 
+/// A string member of an object, or "" if it is missing or not a string
 std::string
 str(const json &j, const char *key)
 {
@@ -67,10 +85,25 @@ str(const json &j, const char *key)
   return "";
 }
 
-// %c and %u as whole topic levels
+/*!
+  Replace the levels "%c" (client identifier) and "%u" (user name) of an
+  ACL topic.
+
+  The client chooses both values. One with a '+' or '#' would turn into a
+  wildcard ("devices/%c/#" with the client identifier "+" covers every
+  device), and one with a '/' would reach into another client's levels
+  ("victim/x"), so such a value, or an empty one, makes the pattern
+  unusable (as Mosquitto does since CVE-2017-7650).
+  @param pattern The ACL topic
+  @param username User name of the client
+  @param clientId Client identifier
+  @param usable Set false if a value could not be used safely
+  @return The topic with the values filled in
+*/
 std::string
-substitute(const std::string &pattern, const std::string &username, const std::string &clientId)
+substitute(const std::string &pattern, const std::string &username, const std::string &clientId, bool &usable)
 {
+  usable = true;
   if (pattern.find('%') == std::string::npos) {
     return pattern;
   }
@@ -80,11 +113,12 @@ substitute(const std::string &pattern, const std::string &username, const std::s
     if (i) {
       out += '/';
     }
-    if (levels[i] == "%c") {
-      out += clientId;
-    }
-    else if (levels[i] == "%u") {
-      out += username;
+    if (levels[i] == "%c" || levels[i] == "%u") {
+      const std::string &v = levels[i] == "%c" ? clientId : username;
+      if (v.empty() || v.find_first_of("+#/") != std::string::npos) {
+        usable = false;
+      }
+      out += v;
     }
     else {
       out += levels[i];
@@ -99,6 +133,16 @@ substitute(const std::string &pattern, const std::string &username, const std::s
 // File
 //
 
+/*!
+  Load the dynamic security file. If it does not exist and an administrator
+  is configured, a file is created as "mosquitto_ctrl dynsec init" would,
+  with an "admin" role and the administrator as a client.
+  @param file Path of the JSON file
+  @param adminUser Administrator to create a new file with (may be empty)
+  @param adminPassword The administrator's password
+  @param error Receives a description on failure
+  @return true if loaded (or created)
+*/
 bool
 DynamicSecurity::load(const std::string &file,
                       const std::string &adminUser,
@@ -149,17 +193,23 @@ DynamicSecurity::load(const std::string &file,
     spdlog::info("MQTT broker: dynamic security file {} created with admin client {}", file, adminUser);
     return true;
   }
-  json j;
   try {
+    json j;
     in >> j;
+    return fromJson(j, error);
   }
   catch (const std::exception &e) {
+    // Not JSON, or a value of the wrong type ("disabled": "yes")
     error = "Dynamic security: " + file + ": " + e.what();
     return false;
   }
-  return fromJson(j, error);
 }
 
+/*!
+  Write the configuration to the file. It is written to "file.new" first
+  and renamed over the file, so a crash or a full disk never leaves a
+  half-written file.
+*/
 bool
 DynamicSecurity::save(std::string &error) const
 {
@@ -190,6 +240,11 @@ DynamicSecurity::save(std::string &error) const
   return true;
 }
 
+/*!
+  Parse a "roles" or "groups" array of {name, priority} objects. A missing
+  priority is -1.
+  @param key "rolename" or "groupname"
+*/
 bool
 DynamicSecurity::parseRoleRefs(const json &arr, std::vector<RoleRef> &out, const char *key, std::string &error) const
 {
@@ -214,6 +269,7 @@ DynamicSecurity::parseRoleRefs(const json &arr, std::vector<RoleRef> &out, const
   return true;
 }
 
+/// Parse and check one ACL object (type, topic filter, priority, allow)
 bool
 DynamicSecurity::parseAcl(const json &j, Acl &acl, std::string &error) const
 {
@@ -232,6 +288,12 @@ DynamicSecurity::parseAcl(const json &j, Acl &acl, std::string &error) const
   return true;
 }
 
+/*!
+  Replace the whole configuration with the content of a dynamic security
+  document. Group membership is read from the groups' "clients" lists, as
+  Mosquitto stores it, and kept with each client.
+  @return false (error filled in) for an invalid document
+*/
 bool
 DynamicSecurity::fromJson(const json &j, std::string &error)
 {
@@ -326,6 +388,11 @@ DynamicSecurity::fromJson(const json &j, std::string &error)
   return true;
 }
 
+/*!
+  A client as JSON. With withPassword (for the file) the password hash,
+  salt, iterations and VSCP rights are included; without (for getClient)
+  the groups are.
+*/
 json
 DynamicSecurity::clientJson(const Client &c, bool withPassword) const
 {
@@ -376,6 +443,7 @@ DynamicSecurity::clientJson(const Client &c, bool withPassword) const
   return j;
 }
 
+/// A group as JSON, with its roles and its member clients
 json
 DynamicSecurity::groupJson(const Group &g) const
 {
@@ -410,6 +478,7 @@ DynamicSecurity::groupJson(const Group &g) const
   return j;
 }
 
+/// A role as JSON, with its ACLs
 json
 DynamicSecurity::roleJson(const Role &r) const
 {
@@ -428,6 +497,7 @@ DynamicSecurity::roleJson(const Role &r) const
   return j;
 }
 
+/// The whole configuration in the file format
 json
 DynamicSecurity::toJson(void) const
 {
@@ -459,6 +529,11 @@ DynamicSecurity::toJson(void) const
 // Authentication and access
 //
 
+/*!
+  Set a client's password as a PBKDF2-SHA-512 hash with a new random salt
+  and 101 iterations (as Mosquitto). An empty password removes it, so the
+  client can not log in with a password.
+*/
 void
 DynamicSecurity::setPassword(Client &c, const std::string &password)
 {
@@ -473,12 +548,14 @@ DynamicSecurity::setPassword(Client &c, const std::string &password)
   c.hash       = crypto::pbkdf2Sha512(password, c.salt, c.iterations, 64);
 }
 
+/// The broker user for a client that logged in
 BrokerUserPtr
 DynamicSecurity::makeUser(const Client &c) const
 {
   return makeExtensionUser(c.username, c.vscpRights, "dynamic-security");
 }
 
+/// Disconnect the clients of a user (after a change that affects them)
 void
 DynamicSecurity::kick(const std::string &username)
 {
@@ -487,6 +564,11 @@ DynamicSecurity::kick(const std::string &username)
   }
 }
 
+/*!
+  Check a login. Users that are not dynamic security clients are left to
+  the broker (defer). A client that is disabled, has no password, is bound
+  to another client identifier or gives a wrong password is refused.
+*/
 ExtDecision
 DynamicSecurity::authenticate(const std::string &clientId,
                               const std::string &username,
@@ -517,6 +599,7 @@ DynamicSecurity::authenticate(const std::string &clientId,
   return EXT_ALLOW;
 }
 
+/// The SCRAM credentials of a client: its salt, iterations and PBKDF2 hash
 bool
 DynamicSecurity::scramCredentials(const std::string &username,
                                   std::string &salt,
@@ -536,6 +619,7 @@ DynamicSecurity::scramCredentials(const std::string &username,
   return true;
 }
 
+/// The default access for an ACL type, used when no ACL matches
 bool
 DynamicSecurity::defaultAccess(const std::string &type) const
 {
@@ -550,6 +634,14 @@ DynamicSecurity::defaultAccess(const std::string &type) const
   return it != m_default.end() && it->second;
 }
 
+/*!
+  Decide a topic check from roles. The client's own roles come first, then
+  the roles of its groups, each list ordered by priority (highest first;
+  equal priorities keep their order). Within a role the ACLs of the asked
+  type are tried by priority and the first match decides. A literal
+  (un)subscribe ACL must equal the filter, a pattern ACL must cover it, and
+  a publish ACL must match the topic.
+*/
 ExtDecision
 DynamicSecurity::decide(const std::vector<RoleRef> &roles,
                         const std::vector<RoleRef> &groups,
@@ -593,7 +685,17 @@ DynamicSecurity::decide(const std::vector<RoleRef> &roles,
     }
     std::stable_sort(acls.begin(), acls.end(), [](const Acl *a, const Acl *b) { return a->priority > b->priority; });
     for (const Acl *a : acls) {
-      std::string pattern = substitute(a->topic, username, clientId);
+      bool usable;
+      std::string pattern = substitute(a->topic, username, clientId, usable);
+      if (!usable) {
+        // Fail closed: an allow rule does not match, a deny rule denies,
+        // so an odd client identifier can neither gain access nor slip
+        // past a deny
+        if (!a->allow) {
+          return EXT_DENY;
+        }
+        continue;
+      }
       bool match;
       if (a->type == "subscribeLiteral" || a->type == "unsubscribeLiteral") {
         match = (pattern == topic);
@@ -612,6 +714,11 @@ DynamicSecurity::decide(const std::vector<RoleRef> &roles,
   return defaultAccess(type) ? EXT_ALLOW : EXT_DENY;
 }
 
+/*!
+  Topic check for a client. Dynamic security clients use their roles,
+  anonymous clients the anonymous group (when set); other users are left
+  to the broker's own ACLs.
+*/
 ExtDecision
 DynamicSecurity::aclCheck(const BrokerUser *user,
                           const std::string &username,
@@ -648,6 +755,11 @@ DynamicSecurity::aclCheck(const BrokerUser *user,
   return decide(roles, groups, type, topic, username, clientId);
 }
 
+/*!
+  May the client send dynamic security commands? A VSCP administrator (or
+  the daemon itself) always may; a dynamic security client needs an ACL
+  that lets it publish to the control topic.
+*/
 bool
 DynamicSecurity::mayControl(const BrokerUser *user, const std::string &username, const std::string &clientId)
 {
@@ -661,6 +773,14 @@ DynamicSecurity::mayControl(const BrokerUser *user, const std::string &username,
 // Commands
 //
 
+/*!
+  Run the commands of a $CONTROL/dynamic-security/v1 message and build the
+  response document, one response per command in order (with its
+  correlationData). The file is saved once if any command changed
+  something.
+  @param payload The message payload: {"commands": [...]}
+  @return The response payload
+*/
 std::string
 DynamicSecurity::handleCommands(const std::string &payload)
 {
@@ -681,7 +801,16 @@ DynamicSecurity::handleCommands(const std::string &payload)
   {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     for (auto const &cmd : req["commands"]) {
-      json r = command(cmd, changed);
+      // A value of the wrong type (json::value() and get() throw
+      // json::type_error) is an error for that command only; uncaught it
+      // would end the daemon
+      json r;
+      try {
+        r = command(cmd, changed);
+      }
+      catch (const std::exception &e) {
+        r = { { "command", str(cmd, "command") }, { "error", std::string("Invalid command: ") + e.what() } };
+      }
       if (cmd.is_object() && cmd.contains("correlationData")) {
         r["correlationData"] = cmd["correlationData"];
       }
@@ -697,6 +826,18 @@ DynamicSecurity::handleCommands(const std::string &payload)
   return resp.dump();
 }
 
+/*!
+  Run one command, Mosquitto's command set: default ACL access; create,
+  delete, modify, enable, disable, get and list clients, set their
+  password or client identifier and add or remove their roles; the same
+  for groups (and their member clients and the anonymous group) and for
+  roles (and their ACLs). A deleted client, and one whose password,
+  client identifier or other login data changed, is disconnected; role
+  and ACL changes need no reconnect, as every topic check reads them.
+  @param cmd The command object
+  @param changed Set true if the configuration changed
+  @return The response for the command ("error" on failure)
+*/
 json
 DynamicSecurity::command(const json &cmd, bool &changed)
 {

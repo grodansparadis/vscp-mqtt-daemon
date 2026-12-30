@@ -31,6 +31,10 @@
 // SOFTWARE.
 //
 
+// The protocol core of the built-in MQTT broker: sessions, routing,
+// retained messages, wills, QoS flows and $SYS, independent of the network
+// (see mqtt_server.h for that side).
+//
 #ifndef VSCP_BROKER_MQTT_BROKER_H
 #define VSCP_BROKER_MQTT_BROKER_H
 
@@ -115,6 +119,7 @@ public:
   }
 };
 
+/// Counters published under $SYS
 struct BrokerStats {
   uint64_t messagesReceived  = 0; // All packets
   uint64_t messagesSent      = 0;
@@ -131,6 +136,11 @@ struct BrokerStats {
   uint64_t authFailures      = 0;
 };
 
+/*!
+  The MQTT broker. Not thread safe: every call is made from one thread (the
+  network thread), except post(), which other threads use to run work in
+  that thread.
+*/
 class Broker {
 public:
   Broker(const BrokerSettings &settings, AuthManager &auth);
@@ -212,6 +222,7 @@ public:
   std::function<int64_t()> nowMs;   // Monotonic milliseconds
   std::function<int64_t()> nowWall; // Unix seconds
 
+  /// A subscription of a session
   struct Subscription {
     std::string fullFilter; // As subscribed, with "$share/group/" and mount point
     std::string filter;     // Without the share prefix
@@ -223,6 +234,7 @@ public:
     uint32_t subscriptionId = 0;
   };
 
+  /// A QoS 1 or 2 message sent to a client and not yet acknowledged
   struct Inflight {
     enum State { WAIT_PUBACK, WAIT_PUBREC, WAIT_PUBCOMP };
     State state = WAIT_PUBACK;
@@ -232,6 +244,7 @@ public:
     std::vector<uint32_t> subIds;
   };
 
+  /// A message waiting for an offline or busy client
   struct Queued {
     MessagePtr msg;
     uint8_t qos = 0;
@@ -239,6 +252,8 @@ public:
     std::vector<uint32_t> subIds;
   };
 
+  /// The state of a client identifier that outlives a connection
+  /// (persistent sessions) or ends with it (expiry 0)
   struct Session {
     std::string clientId;
     AuthManager *auth = nullptr;   // Users and ACLs (the listener's)
@@ -262,6 +277,7 @@ public:
     bool isBridge  = false;             // Connected as a Mosquitto bridge (try_private)
   };
 
+  /// One network connection, from accept to close
   struct Connection {
     ClientLink *link          = nullptr;
     ListenerSettings *listener = nullptr;

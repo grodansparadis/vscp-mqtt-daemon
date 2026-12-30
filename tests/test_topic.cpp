@@ -21,6 +21,43 @@ TEST(Topic, ValidNames)
   EXPECT_FALSE(isValidTopicName(std::string("a\0b", 3)));
 }
 
+// A topic goes on the wire with a 16 bit length, so names and filters
+// longer than 65535 bytes are refused (a bridge prefix or a rewrite could
+// otherwise build one and corrupt the packet stream)
+TEST(Topic, MaximumLength)
+{
+  EXPECT_TRUE(isValidTopicName(std::string(MAX_TOPIC_LENGTH, 'a')));
+  EXPECT_FALSE(isValidTopicName(std::string(MAX_TOPIC_LENGTH + 1, 'a')));
+  EXPECT_TRUE(isValidTopicFilter(std::string(MAX_TOPIC_LENGTH - 2, 'a') + "/#"));
+  EXPECT_FALSE(isValidTopicFilter(std::string(MAX_TOPIC_LENGTH - 1, 'a') + "/#"));
+}
+// A client can subscribe to a filter of about 32000 '+' levels. Matching
+// and freeing the tree must not recurse per level (that overflowed the
+// stack under AddressSanitizer).
+TEST(Topic, DeepFilter)
+{
+  std::string filter = "+";
+  while (filter.size() + 2 <= MAX_TOPIC_LENGTH) {
+    filter += "/+";
+  }
+  std::string topic(filter.size(), '/');
+  for (size_t i = 0; i < topic.size(); i += 2) {
+    topic[i] = 'a';
+  }
+  ASSERT_TRUE(isValidTopicFilter(filter));
+  ASSERT_TRUE(isValidTopicName(topic));
+  EXPECT_TRUE(topicMatches(filter, topic));
+
+  SubscriptionTree tree;
+  tree.add(filter, { "c", filter });
+  std::vector<SubscriptionTree::Key> out;
+  tree.match(topic, out);
+  EXPECT_EQ(out.size(), 1u);
+  tree.remove(filter, { "c", filter });
+  EXPECT_EQ(tree.size(), 0u);
+  tree.add(filter, { "c", filter });
+  // The tree is freed here with the deep branch in it
+}
 TEST(Topic, ValidFilters)
 {
   EXPECT_TRUE(isValidTopicFilter("#"));

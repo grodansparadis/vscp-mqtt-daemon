@@ -29,6 +29,11 @@
 // SOFTWARE.
 //
 
+// MQTT control packets (3.1, 3.1.1 and 5): the packet structures, a decoder
+// that splits a byte stream into packets, and decoders and encoders for the
+// bodies. Decoders check everything the specification requires of a client
+// packet, so the broker only sees well formed packets.
+//
 #ifndef VSCP_BROKER_MQTT_PACKET_H
 #define VSCP_BROKER_MQTT_PACKET_H
 
@@ -46,6 +51,7 @@ const uint8_t MQTT_V31  = 3;
 const uint8_t MQTT_V311 = 4;
 const uint8_t MQTT_V5   = 5;
 
+// Control packet types (the high four bits of the first byte)
 enum PacketType : uint8_t {
   CONNECT     = 1,
   CONNACK     = 2,
@@ -187,6 +193,7 @@ struct Properties {
   std::optional<uint8_t> sharedSubAvailable;
 };
 
+// The will message of a CONNECT
 struct Will {
   std::string topic;
   std::string payload;
@@ -195,6 +202,7 @@ struct Will {
   Properties props;
 };
 
+// CONNECT. Absent user name, password and will are empty optionals.
 struct ConnectPacket {
   std::string protocolName;
   uint8_t version    = MQTT_V311;
@@ -208,6 +216,8 @@ struct ConnectPacket {
   bool bridge = false; // Protocol level with bit 7 set (a Mosquitto bridge, try_private)
 };
 
+// PUBLISH. packetId is 0 for QoS 0. An MQTT 5 topic may be empty when a
+// topic alias is used.
 struct PublishPacket {
   std::string topic;
   uint16_t packetId = 0;
@@ -226,6 +236,8 @@ struct AckPacket {
   Properties props;
 };
 
+// One filter of a SUBSCRIBE with its options. retainHandling (MQTT 5):
+// 0 send retained messages, 1 only for a new subscription, 2 never.
 struct SubscriptionRequest {
   std::string filter;
   uint8_t qos               = 0;
@@ -234,23 +246,27 @@ struct SubscriptionRequest {
   uint8_t retainHandling    = 0;
 };
 
+// SUBSCRIBE
 struct SubscribePacket {
   uint16_t packetId = 0;
   Properties props;
   std::vector<SubscriptionRequest> topics;
 };
 
+// UNSUBSCRIBE
 struct UnsubscribePacket {
   uint16_t packetId = 0;
   Properties props;
   std::vector<std::string> topics;
 };
 
+// DISCONNECT (reason and properties only in MQTT 5)
 struct DisconnectPacket {
   uint8_t reason = RC_SUCCESS;
   Properties props;
 };
 
+// AUTH (MQTT 5)
 struct AuthPacket {
   uint8_t reason = RC_SUCCESS;
   Properties props;
@@ -280,12 +296,16 @@ public:
 
   explicit FrameDecoder(uint32_t maxPacketSize = 0) : m_max(maxPacketSize) {}
 
+  /// The largest packet accepted (0: no limit)
   void setMaxPacketSize(uint32_t max) { m_max = max; }
+  /// Add received bytes
   void append(const char *data, size_t len) { m_buf.append(data, len); }
 
-  /// Take the next packet from the buffer
+  /// Take the next packet from the buffer. NEED_MORE until a whole packet
+  /// is there; after MALFORMED or TOO_LARGE the connection must close.
   Result next(RawPacket &packet);
 
+  /// Bytes received but not yet taken as packets
   size_t buffered(void) const { return m_buf.size(); }
 
 private:
@@ -299,7 +319,9 @@ struct DecodeError {
   std::string text;
 };
 
-// Decoders: return false and fill err on a malformed packet or a protocol error
+// Decoders: return false and fill err on a malformed packet or a protocol
+// error. version is the connection's protocol level. decodePublish checks
+// a client's packet unless fromClient is false (a packet from a broker).
 bool
 decodeConnect(const RawPacket &raw, ConnectPacket &pkt, DecodeError &err);
 bool
@@ -317,7 +339,8 @@ decodeAuth(const RawPacket &raw, AuthPacket &pkt, DecodeError &err);
 bool
 decodeConnack(const RawPacket &raw, uint8_t version, ConnackPacket &pkt, DecodeError &err);
 
-// Encoders: return the whole packet
+// Encoders: return the whole packet. Strings must be shorter than 65536
+// bytes (the length field is 16 bits); the broker checks topics for this.
 std::string
 encodeConnack(uint8_t version, bool sessionPresent, uint8_t reason, const Properties &props);
 std::string
@@ -347,7 +370,8 @@ encodePingreq(void);
 std::string
 encodeClientDisconnect(uint8_t version, uint8_t reason, const Properties &props);
 
-// Helpers
+// Helpers: append a variable byte integer (at most 268435455), and check
+// that a string is well formed UTF-8 without U+0000 or surrogates
 void
 writeVarInt(std::string &out, uint32_t value);
 bool

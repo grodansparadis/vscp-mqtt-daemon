@@ -27,6 +27,11 @@
 // SOFTWARE.
 //
 
+// Thin wrappers around OpenSSL for the broker's authentication: base64,
+// SHA-2 digests, HMAC, PBKDF2 password hashes in the Mosquitto "$7$" format
+// and secure random bytes. All values are passed as std::string holding
+// raw bytes.
+//
 #include "mqtt_crypto.h"
 
 #include <openssl/crypto.h>
@@ -40,15 +45,28 @@
 namespace vscpbroker {
 namespace crypto {
 
+/*!
+  Base64 encode (standard alphabet, with padding, no line breaks).
+  @param data Bytes to encode
+  @return The encoded text
+*/
 std::string
 base64Encode(const std::string &data)
 {
+  // Four output characters per three input bytes, plus the NUL EVP_EncodeBlock writes
   std::string out(4 * ((data.size() + 2) / 3) + 1, '\0');
   int n = EVP_EncodeBlock((unsigned char *) &out[0], (const unsigned char *) data.data(), (int) data.size());
   out.resize(n > 0 ? (size_t) n : 0);
   return out;
 }
 
+/*!
+  Base64 decode. The input must be a whole number of four character groups;
+  line breaks are not accepted.
+  @param in Text to decode
+  @param out Receives the decoded bytes
+  @return true on success, false for malformed input
+*/
 bool
 base64Decode(const std::string &in, std::string &out)
 {
@@ -78,6 +96,7 @@ base64Decode(const std::string &in, std::string &out)
 
 namespace {
 
+/// One-shot message digest with the given algorithm
 std::string
 digest(const EVP_MD *md, const std::string &data)
 {
@@ -89,18 +108,21 @@ digest(const EVP_MD *md, const std::string &data)
 
 } // namespace
 
+/// SHA-256 digest (32 raw bytes)
 std::string
 sha256(const std::string &data)
 {
   return digest(EVP_sha256(), data);
 }
 
+/// SHA-512 digest (64 raw bytes)
 std::string
 sha512(const std::string &data)
 {
   return digest(EVP_sha512(), data);
 }
 
+/// HMAC-SHA-512 of data with key (64 raw bytes)
 std::string
 hmacSha512(const std::string &key, const std::string &data)
 {
@@ -116,6 +138,14 @@ hmacSha512(const std::string &key, const std::string &data)
   return std::string((const char *) out, len);
 }
 
+/*!
+  Derive a key from a password with PBKDF2-HMAC-SHA-512.
+  @param password The password
+  @param salt Random salt
+  @param iterations Iteration count
+  @param length Number of bytes to derive
+  @return The derived key
+*/
 std::string
 pbkdf2Sha512(const std::string &password, const std::string &salt, int iterations, size_t length)
 {
@@ -131,6 +161,11 @@ pbkdf2Sha512(const std::string &password, const std::string &salt, int iteration
   return out;
 }
 
+/*!
+  Cryptographically secure random bytes from the OpenSSL generator. The
+  process is aborted if the generator fails, as continuing would make salts,
+  nonces and keys predictable.
+*/
 std::string
 randomBytes(size_t n)
 {
@@ -141,6 +176,11 @@ randomBytes(size_t n)
   return out;
 }
 
+/*!
+  Compare two secrets in time that does not depend on where they differ, so
+  a password or hash can not be found byte by byte by timing the replies.
+  Only the length comparison is not constant time; lengths are not secret.
+*/
 bool
 constantTimeEqual(const std::string &a, const std::string &b)
 {
@@ -150,6 +190,12 @@ constantTimeEqual(const std::string &a, const std::string &b)
   return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
+/*!
+  Parse a Mosquitto PBKDF2-SHA-512 password hash "$7$iterations$salt$hash"
+  (salt and hash in base64). The iteration count is limited to 10 million
+  so a password file can not make every login take minutes.
+  @return true if the string is a well formed hash
+*/
 bool
 parsePbkdf2Hash(const std::string &str, Pbkdf2Hash &out)
 {
@@ -181,6 +227,10 @@ parsePbkdf2Hash(const std::string &str, Pbkdf2Hash &out)
   return base64Decode(parts[1], out.salt) && base64Decode(parts[2], out.hash) && !out.hash.empty();
 }
 
+/*!
+  Make a Mosquitto compatible "$7$" password hash with a random 12 byte salt
+  and a 64 byte PBKDF2-SHA-512 key.
+*/
 std::string
 makePbkdf2Hash(const std::string &password, int iterations)
 {

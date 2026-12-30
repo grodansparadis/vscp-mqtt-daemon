@@ -635,6 +635,38 @@ TEST_F(BrokerTest, MountPoint)
   EXPECT_EQ(p.topic, "t"); // Mount point removed again
 }
 
+// The mount point is added to a topic of the client: a topic of the largest
+// length is then too long for the two byte length field. It was routed and
+// written with a wrong length to subscribers without the mount point, so
+// the rest of the topic was read by them as further packets.
+TEST_F(BrokerTest, MountPointTopicTooLong)
+{
+  ListenerSettings mounted;
+  mounted.mountPoint = "site1/";
+  Client m(*broker, &mounted);
+  Client sub(*broker, &listener);
+  ASSERT_EQ(m.connect("m"), 0);
+  ASSERT_EQ(sub.connect("sub"), 0);
+  sub.subscribe("#");
+  m.publish(std::string(65535, 'a'), "x");
+  PublishPacket p;
+  EXPECT_FALSE(sub.nextPublish(p));
+  EXPECT_TRUE(m.closed());
+
+  // A will topic that is too long with the mount point is refused at connect
+  Client w(*broker, &mounted);
+  ConnectPacket cp;
+  cp.version  = MQTT_V311;
+  cp.clientId = "w";
+  cp.will     = Will();
+  cp.will->topic   = std::string(65535, 'w');
+  cp.will->payload = "gone";
+  w.raw(encodeConnect(cp));
+  RawPacket r;
+  ASSERT_TRUE(w.next(r));
+  EXPECT_EQ(r.type, CONNACK);
+  EXPECT_NE((uint8_t) r.body[1], 0);
+}
 TEST_F(BrokerTest, MaxQos)
 {
   settings.maxQos = 1;
@@ -716,6 +748,56 @@ TEST_F(BrokerTest, Authentication)
   EXPECT_EQ(d.connect("d", true, std::string("u"), std::string("bad")), RC_BAD_USERNAME_OR_PASSWORD);
 }
 
+// A session belongs to the user that made it. Another user who connects
+// with the same client identifier and asks to resume it got the first
+// user's subscriptions and the messages queued for that user.
+TEST_F(BrokerTest, SessionNotResumedByAnotherUser)
+{
+  ASSERT_GE(sodium_init(), 0);
+  char hash[crypto_pwhash_STRBYTES];
+  ASSERT_EQ(crypto_pwhash_str(hash, "pw", 2, crypto_pwhash_OPSLIMIT_MIN, crypto_pwhash_MEMLIMIT_MIN), 0);
+  json users = json::array();
+  users.push_back({ { "username", "alice" }, { "password", hash }, { "privilege", "user" } });
+  users.push_back({ { "username", "mallory" }, { "password", hash }, { "privilege", "user" } });
+  std::string error;
+  ASSERT_TRUE(auth.loadRemoteUsers(users, error));
+  make();
+  {
+    Client a(*broker, &listener);
+    ASSERT_EQ(a.connect("p", false, std::string("alice"), std::string("pw")), 0);
+    a.subscribe("private/alice", 1);
+    a.disconnect();
+  }
+  Client pub(*broker, &listener);
+  ASSERT_EQ(pub.connect("pub"), 0);
+  pub.publish("private/alice", "secret", 1);
+
+  // Another user: a new session, nothing of alice's
+  bool present = true;
+  {
+    Client m(*broker, &listener);
+    ASSERT_EQ(m.connect("p", false, std::string("mallory"), std::string("pw"), std::nullopt, Properties(), &present), 0);
+    EXPECT_FALSE(present);
+    PublishPacket p;
+    EXPECT_FALSE(m.nextPublish(p));
+    m.disconnect();
+  }
+
+  // The same user resumes as before
+  {
+    Client a(*broker, &listener);
+    ASSERT_EQ(a.connect("p", false, std::string("alice"), std::string("pw")), 0);
+    a.subscribe("private/alice", 1);
+    a.disconnect();
+  }
+  pub.publish("private/alice", "again", 1);
+  Client a(*broker, &listener);
+  ASSERT_EQ(a.connect("p", false, std::string("alice"), std::string("pw"), std::nullopt, Properties(), &present), 0);
+  EXPECT_TRUE(present);
+  PublishPacket p;
+  ASSERT_TRUE(a.nextPublish(p));
+  EXPECT_EQ(p.payload, "again");
+}
 TEST_F(BrokerTest, AclOnPublishAndDelivery)
 {
   json acl = json::parse(R"([

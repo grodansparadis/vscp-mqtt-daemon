@@ -28,6 +28,14 @@
 // SOFTWARE.
 //
 
+// AuthManager: who may connect to the built-in broker and what they may do.
+// Users come from the daemon's "remoteuser" configuration (the same users as
+// vscp-tcpip-daemon, with argon2 password hashes), Mosquitto password files
+// ($6$ and $7$ hashes) and the internal user of the daemon's own clients.
+// Topic access comes from JSON ACL rules or Mosquitto ACL files, VSCP
+// rights limit which events a user may publish and receive, and extensions
+// (dynamic security, rewrite rules, plugins) are asked first at every step.
+//
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -59,6 +67,7 @@ namespace vscpbroker {
 
 namespace {
 
+/// Copy without leading and trailing white space
 std::string
 trim(const std::string &s)
 {
@@ -70,6 +79,7 @@ trim(const std::string &s)
   return s.substr(b, e - b + 1);
 }
 
+/// Split on sep; the parts are trimmed and empty parts dropped
 std::vector<std::string>
 splitOn(const std::string &s, char sep)
 {
@@ -85,6 +95,7 @@ splitOn(const std::string &s, char sep)
   return out;
 }
 
+/// Case insensitive comparison (ASCII)
 bool
 iequals(const std::string &a, const char *b)
 {
@@ -100,6 +111,7 @@ iequals(const std::string &a, const char *b)
   return true;
 }
 
+/// SHA-256 digest (binary)
 std::string
 sha256(const std::string &data)
 {
@@ -109,6 +121,7 @@ sha256(const std::string &data)
   return std::string((const char *) md, len);
 }
 
+/// Decode standard base64; padding and line breaks are ignored
 bool
 base64Decode(const std::string &in, std::string &out)
 {
@@ -134,6 +147,7 @@ base64Decode(const std::string &in, std::string &out)
   return true;
 }
 
+/// Compare secrets in a time that does not depend on where they differ
 bool
 constantTimeEqual(const std::string &a, const std::string &b)
 {
@@ -143,7 +157,16 @@ constantTimeEqual(const std::string &a, const std::string &b)
   return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
-// Parse "a.b.c.d[/n]" or an IPv6 address with an optional prefix
+/*!
+  Parse "a.b.c.d[/n]" or an IPv6 address with an optional prefix. Without
+  a prefix the whole address must match. An IPv4-mapped IPv6 address is
+  turned into IPv4, so both forms match the same rules.
+  @param str The address
+  @param family Receives AF_INET or AF_INET6
+  @param addr Receives the address (4 or 16 bytes, rest zero)
+  @param prefix Receives the prefix length in bits
+  @return false if the address or prefix is invalid
+*/
 bool
 parseNet(const std::string &str, int &family, unsigned char addr[16], int &prefix)
 {
@@ -190,6 +213,7 @@ parseNet(const std::string &str, int &family, unsigned char addr[16], int &prefi
   return false;
 }
 
+/// True if the first prefix bits of addr and net are equal
 bool
 inNet(const unsigned char *addr, const unsigned char *net, int prefix)
 {
@@ -211,6 +235,11 @@ inNet(const unsigned char *addr, const unsigned char *net, int prefix)
 // parseRights
 //
 
+/*!
+  Rights as in the VSCP daemons: names separated by '/' (admin, user,
+  driver, send-events, ...), or numbers (decimal or 0x hex) that are or'ed
+  in. Unknown names count as 0.
+*/
 uint32_t
 parseRights(const std::string &rights)
 {
@@ -263,6 +292,13 @@ parseRights(const std::string &rights)
 // isRemoteAllowed
 //
 
+/*!
+  Is a user allowed to connect from an address? As vscp-tcpip-daemon: the
+  list holds "+net" (allow) and "-net" (deny) entries and the last entry
+  that matches decides; with no match, or an empty list, the connection is
+  allowed. A malformed entry denies everything, so a typing error never
+  opens access. A Unix socket connection (no address) is always allowed.
+*/
 bool
 isRemoteAllowed(const std::vector<std::string> &remotes, const std::string &address)
 {
@@ -300,6 +336,11 @@ isRemoteAllowed(const std::vector<std::string> &remotes, const std::string &addr
 // verifyPasswordHash
 //
 
+/*!
+  Check a password against a stored hash: argon2 (libsodium, as the VSCP
+  daemons store it), Mosquitto's $6$ (salted SHA-512) or $7$
+  (PBKDF2-SHA512). Any other format never matches.
+*/
 bool
 verifyPasswordHash(const std::string &hash, const std::string &password)
 {
@@ -368,6 +409,7 @@ verifyPasswordHash(const std::string &hash, const std::string &password)
 // BrokerUser
 //
 
+/// A user that a plugin or dynamic security authenticated
 BrokerUserPtr
 makeExtensionUser(const std::string &name, uint32_t rights, const std::string &source)
 {
@@ -379,6 +421,10 @@ makeExtensionUser(const std::string &name, uint32_t rights, const std::string &s
   return u;
 }
 
+/*!
+  Is the user allowed to send an event of this class and type? Checks the
+  user's allowed_events list; an empty list allows all events.
+*/
 bool
 BrokerUser::isAllowedToSendEvent(uint16_t vscpClass, uint16_t vscpType) const
 {
@@ -417,6 +463,7 @@ BrokerUser::isAllowedToSendEvent(uint16_t vscpClass, uint16_t vscpType) const
   return false;
 }
 
+/// Parse an ACL access word: read, write, readwrite, subscribe or deny
 bool
 parseAclAccess(const std::string &str, uint8_t &access)
 {
@@ -447,6 +494,7 @@ parseAclAccess(const std::string &str, uint8_t &access)
 
 AuthManager::AuthManager() : m_ext(std::make_shared<const std::vector<AuthExtensionPtr>>()) {}
 
+/// Remove all users and ACL rules
 void
 AuthManager::clear(void)
 {
@@ -456,6 +504,7 @@ AuthManager::clear(void)
   m_verified.clear();
 }
 
+/// The user with this name, or null
 BrokerUserPtr
 AuthManager::findUser(const std::string &name) const
 {
@@ -464,6 +513,7 @@ AuthManager::findUser(const std::string &name) const
   return (it == m_users.end()) ? nullptr : it->second;
 }
 
+/// The number of users (the internal user included)
 size_t
 AuthManager::userCount(void) const
 {
@@ -471,6 +521,11 @@ AuthManager::userCount(void) const
   return m_users.size();
 }
 
+/*!
+  Load the daemon's "remoteuser" array: name, argon2 password hash,
+  rights, allowed remote addresses, allowed events and an event filter.
+  Users without a name or password are skipped, as in vscp-tcpip-daemon.
+*/
 bool
 AuthManager::loadRemoteUsers(const nlohmann::json &arr, std::string &error)
 {
@@ -516,6 +571,10 @@ AuthManager::loadRemoteUsers(const nlohmann::json &arr, std::string &error)
   return true;
 }
 
+/*!
+  Load a Mosquitto password file ("user:hash" lines). Such users get the
+  "user" rights. A user already loaded from the configuration is kept.
+*/
 bool
 AuthManager::loadPasswordFile(const std::string &path, std::string &error)
 {
@@ -549,6 +608,11 @@ AuthManager::loadPasswordFile(const std::string &path, std::string &error)
   return true;
 }
 
+/*!
+  Load ACL rules from the configuration: objects with "topic" (and "user":
+  a name, "*" or "$anonymous") or "pattern" (%c and %u replaced), and
+  "access". The rules are added to the rules already loaded.
+*/
 bool
 AuthManager::loadAclJson(const nlohmann::json &arr, std::string &error)
 {
@@ -600,6 +664,12 @@ AuthManager::loadAclJson(const nlohmann::json &arr, std::string &error)
   return true;
 }
 
+/*!
+  Load a Mosquitto ACL file: "user <name>" starts the rules of a user
+  (rules before any "user" line are for anonymous clients), "topic
+  [read|write|readwrite|deny] <topic>" and "pattern [...] <topic>". The
+  whole file is refused on an unknown keyword or a missing topic.
+*/
 bool
 AuthManager::loadAclFile(const std::string &path, std::string &error)
 {
@@ -668,6 +738,10 @@ AuthManager::loadAclFile(const std::string &path, std::string &error)
   return true;
 }
 
+/*!
+  Add the daemon's own user: a random secret, the given rights, loopback
+  connections only, and no ACL or event limits.
+*/
 void
 AuthManager::addInternalUser(const std::string &name, const std::string &secret, uint32_t rights)
 {
@@ -682,6 +756,21 @@ AuthManager::addInternalUser(const std::string &name, const std::string &secret,
   m_users[name] = user;
 }
 
+/*!
+  Authenticate a connecting client. Extensions are asked first (not for
+  the internal user); the first that allows or denies decides. Then
+  anonymous clients are checked against allow-anonymous, and a known user's
+  allowed addresses and password (or the user name from the client's
+  certificate). Every refusal of a named user has the same reason code, so
+  a client can not learn which users exist.
+  @param username The CONNECT user name
+  @param password The CONNECT password
+  @param remoteAddress The client's address (empty for a Unix socket)
+  @param certUser The user name from the client certificate or PSK identity
+                  (no password is checked then)
+  @param clientId The client identifier
+  @return The result: ok and user, or the reason code and a text for the log
+*/
 AuthResult
 AuthManager::authenticate(const std::optional<std::string> &username,
                           const std::optional<std::string> &password,
@@ -739,8 +828,14 @@ AuthManager::authenticate(const std::optional<std::string> &username,
     return res;
   }
 
+  // Where the user may connect from is checked before the password, so a
+  // password can not be guessed from an address the user is not allowed to
+  // use. The refusal has the same reason code as a wrong password (the text
+  // with the details is only logged), so a client can not tell that the
+  // user exists and is limited to some addresses.
   AuthResult where = authorizeUser(user, remoteAddress);
   if (!where.ok) {
+    where.reason = RC_BAD_USERNAME_OR_PASSWORD;
     return where;
   }
 
@@ -776,6 +871,10 @@ AuthManager::authenticate(const std::optional<std::string> &username,
   return res;
 }
 
+/*!
+  May this user connect from this address? The internal user only from
+  loopback, others as their allowed_remotes list says.
+*/
 AuthResult
 AuthManager::authorizeUser(const BrokerUserPtr &user, const std::string &remoteAddress) const
 {
@@ -804,6 +903,11 @@ AuthManager::authorizeUser(const BrokerUserPtr &user, const std::string &remoteA
   return res;
 }
 
+/*!
+  The SCRAM-SHA-512 credentials of a user: from an extension (dynamic
+  security), else from a built-in user with a $7$ (PBKDF2-SHA512) hash.
+  @return false if the user is unknown or has no such hash
+*/
 bool
 AuthManager::scramCredentials(const std::string &username,
                               std::string &salt,
@@ -839,6 +943,10 @@ AuthManager::scramCredentials(const std::string &username,
   return true;
 }
 
+/*!
+  Set the extensions. The list is swapped atomically, so the broker thread
+  can use the old one while a reload installs a new one.
+*/
 void
 AuthManager::setExtensions(const std::vector<AuthExtensionPtr> &ext)
 {
@@ -850,12 +958,17 @@ AuthManager::setExtensions(const std::vector<AuthExtensionPtr> &ext)
   m_hooks.store(hooks);
 }
 
+/// The current extensions (a snapshot that stays valid while held)
 ExtensionList
 AuthManager::extensions(void) const
 {
   return std::atomic_load(&m_ext);
 }
 
+// Hook calls: each extension with the hook is called in order; the first
+// that denies decides. hasHook() skips the work when no extension has it.
+
+/// A client is connecting (after authentication, before CONNACK)
 ExtDecision
 AuthManager::connecting(ExtClient &client) const
 {
@@ -870,6 +983,7 @@ AuthManager::connecting(ExtClient &client) const
   return EXT_DEFER;
 }
 
+/// A client has connected
 void
 AuthManager::connected(const ExtClient &client) const
 {
@@ -883,6 +997,7 @@ AuthManager::connected(const ExtClient &client) const
   }
 }
 
+/// A client has disconnected
 void
 AuthManager::disconnected(const ExtClient &client, int reason) const
 {
@@ -896,6 +1011,7 @@ AuthManager::disconnected(const ExtClient &client, int reason) const
   }
 }
 
+/// May the client subscribe to this filter?
 bool
 AuthManager::subscribeAllowed(const ExtClient &client, const std::string &filter, uint8_t qos) const
 {
@@ -910,6 +1026,7 @@ AuthManager::subscribeAllowed(const ExtClient &client, const std::string &filter
   return true;
 }
 
+/// May the client unsubscribe from this filter?
 bool
 AuthManager::unsubscribeAllowed(const ExtClient &client, const std::string &filter) const
 {
@@ -924,6 +1041,7 @@ AuthManager::unsubscribeAllowed(const ExtClient &client, const std::string &filt
   return true;
 }
 
+/// A message from a client; false if an extension refuses it (it may also change it)
 bool
 AuthManager::messageIn(const ExtClient &client, ExtMessage &msg) const
 {
@@ -938,6 +1056,7 @@ AuthManager::messageIn(const ExtClient &client, ExtMessage &msg) const
   return true;
 }
 
+/// A message to a client; false if an extension refuses it (it may also change it)
 bool
 AuthManager::messageOut(const ExtClient &receiver, ExtMessage &msg) const
 {
@@ -952,6 +1071,7 @@ AuthManager::messageOut(const ExtClient &receiver, ExtMessage &msg) const
   return true;
 }
 
+/// MQTT 5 enhanced authentication handled by an extension
 ExtAuthResult
 AuthManager::extendedAuth(bool start,
                           const ExtClient &client,
@@ -978,6 +1098,10 @@ AuthManager::extendedAuth(bool start,
   return EXT_AUTH_NOT_SUPPORTED;
 }
 
+/*!
+  Load a TLS-PSK file ("identity:hexkey" lines, as Mosquitto). The whole
+  file is refused if a line is malformed.
+*/
 bool
 AuthManager::loadPskFile(const std::string &path, std::string &error)
 {
@@ -1014,6 +1138,7 @@ AuthManager::loadPskFile(const std::string &path, std::string &error)
   return true;
 }
 
+/// The key of a PSK identity: from an extension, else from the PSK file
 bool
 AuthManager::pskKey(const std::string &identity, std::string &key, const std::string &hint) const
 {
@@ -1033,6 +1158,7 @@ AuthManager::pskKey(const std::string &identity, std::string &key, const std::st
   return true;
 }
 
+/// The number of PSK identities loaded
 size_t
 AuthManager::pskCount(void) const
 {
@@ -1040,6 +1166,11 @@ AuthManager::pskCount(void) const
   return m_psk.size();
 }
 
+/*!
+  Take the users, ACL rules, PSK keys and anonymous settings of another
+  manager (a reload). Both are locked in a fixed order. Cached password
+  checks are dropped, as passwords may have changed.
+*/
 void
 AuthManager::replaceWith(AuthManager &other)
 {
@@ -1057,6 +1188,22 @@ AuthManager::replaceWith(AuthManager &other)
   m_verified.clear();
 }
 
+/*!
+  May a client read, write, subscribe or unsubscribe a topic?
+  1. Nobody publishes to $ topics, except a bridge to its own state topic.
+  2. The internal user may do anything.
+  3. Extensions are asked; the first that allows or denies decides.
+  4. With no ACL rules everything is allowed. Otherwise a deny rule that
+     matches refuses, and some matching rule must give the access. A
+     subscription needs a read rule that covers the whole filter (or a
+     subscribe rule that matches).
+  @param user The authenticated user (null for anonymous)
+  @param username The user name
+  @param clientId The client identifier (for %c)
+  @param topic The topic, or the filter for (un)subscribe
+  @param access ACL_READ, ACL_WRITE, ACL_SUBSCRIBE or ACL_UNSUBSCRIBE
+  @return true if allowed
+*/
 bool
 AuthManager::aclCheck(const BrokerUserPtr &user,
                       const std::string &username,
@@ -1167,6 +1314,14 @@ AuthManager::aclCheck(const BrokerUserPtr &user,
 // VSCP events
 //
 
+/*!
+  Is a payload a VSCP event, and which? JSON, XML and the comma separated
+  string form are recognized, each only when it has the fields of an
+  event, so ordinary payloads are not taken for events.
+  @param payload The message payload
+  @param ex Receives the event
+  @return true if the payload is a valid VSCP event
+*/
 bool
 AuthManager::parseVscpEvent(const std::string &payload, vscpEventEx &ex)
 {
@@ -1218,6 +1373,12 @@ AuthManager::parseVscpEvent(const std::string &payload, vscpEventEx &ex)
   return false;
 }
 
+/*!
+  May the user publish this payload? Payloads that are not VSCP events are
+  allowed. For events the user needs the send-events right, the class and
+  type must be in allowed_events, and protocol (level I and II) and HLO
+  events need their own rights.
+*/
 bool
 AuthManager::vscpPublishAllowed(const BrokerUser *user, uint32_t anonymousRights, const std::string &payload)
 {
@@ -1247,6 +1408,11 @@ AuthManager::vscpPublishAllowed(const BrokerUser *user, uint32_t anonymousRights
   return true;
 }
 
+/*!
+  May the user receive this payload? Payloads that are not VSCP events are
+  delivered. Events need the receive-events right and must pass the user's
+  event filter.
+*/
 bool
 AuthManager::vscpDeliveryAllowed(const BrokerUser *user, uint32_t anonymousRights, const std::string &payload)
 {

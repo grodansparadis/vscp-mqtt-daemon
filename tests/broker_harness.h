@@ -119,6 +119,9 @@ public:
     raw(encodeSubscribe(m_version, s));
     RawPacket p;
     std::vector<uint8_t> codes;
+    // Other packets are kept for later; they are put back only after the
+    // loop, as next() takes pending packets first and would get them again
+    std::deque<RawPacket> other;
     while (next(p)) {
       if (p.type == SUBACK) {
         size_t pos = 2;
@@ -130,8 +133,9 @@ public:
         }
         break;
       }
-      m_pending.push_back(p);
+      other.push_back(p);
     }
+    m_pending.insert(m_pending.begin(), other.begin(), other.end());
     return codes;
   }
 

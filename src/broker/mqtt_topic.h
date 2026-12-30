@@ -40,15 +40,20 @@
 
 namespace vscpbroker {
 
+/// Longest topic name or filter in bytes: MQTT sends it with a 16 bit length
+const size_t MAX_TOPIC_LENGTH = 65535;
+
 /// Split a topic or filter into its levels ("a//b" gives "a", "", "b")
 std::vector<std::string>
 splitTopic(const std::string &topic);
 
-/// A topic name a client may publish to: not empty, no wildcards
+/// A topic name a client may publish to: not empty, at most
+/// MAX_TOPIC_LENGTH bytes, no wildcards and no U+0000
 bool
 isValidTopicName(const std::string &topic);
 
-/// A topic filter: '#' only as the last whole level, '+' only as a whole level
+/// A topic filter: not empty, at most MAX_TOPIC_LENGTH bytes, no U+0000,
+/// '#' only as the last whole level, '+' only as a whole level
 bool
 isValidTopicFilter(const std::string &filter);
 
@@ -109,11 +114,6 @@ private:
     std::map<std::string, std::unique_ptr<Node>> children;
     std::set<Key> subs;
   };
-
-  void matchNode(const Node *node,
-                 const std::vector<std::string> &levels,
-                 size_t idx,
-                 std::vector<Key> &out) const;
 
   std::unique_ptr<Node> m_root;
   size_t m_count = 0;

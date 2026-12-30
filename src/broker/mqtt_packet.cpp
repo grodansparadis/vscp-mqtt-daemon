@@ -27,6 +27,19 @@
 // SOFTWARE.
 //
 
+// MQTT control packet codec for the built-in broker.
+//
+// Decoding is split in two steps. FrameDecoder cuts a byte stream into
+// control packets using the fixed header (type, flags and the variable
+// length "remaining length"). The decodeXxx() functions then parse the
+// variable header and payload of one packet into a plain struct and check
+// it against the MQTT 3.1, 3.1.1 and 5.0 specifications. Every read is
+// bounds checked, so a malformed or truncated packet is reported through
+// DecodeError and never reads past the received data.
+//
+// The encodeXxx() functions build complete packets (fixed header included)
+// ready to be written to a connection.
+//
 #include "mqtt_packet.h"
 
 namespace vscpbroker {
@@ -35,6 +48,13 @@ namespace vscpbroker {
 // connackV3FromReason
 //
 
+/*!
+  Map an MQTT 5 CONNACK reason code to the nearest MQTT 3.1/3.1.1 return
+  code. 3.x has only six return codes, so every refusal that has no exact
+  counterpart is reported as "server unavailable".
+  @param reason MQTT 5 reason code (RC_xxx)
+  @return MQTT 3.x CONNACK return code (V3_xxx)
+*/
 uint8_t
 connackV3FromReason(uint8_t reason)
 {
@@ -60,6 +80,16 @@ connackV3FromReason(uint8_t reason)
 // UTF-8
 //
 
+/*!
+  Check that a string is well formed UTF-8 as MQTT requires for topic names,
+  client identifiers, user names and string properties.
+
+  Refused are: U+0000, invalid lead and continuation bytes, truncated
+  sequences, overlong encodings, UTF-16 surrogates (U+D800-U+DFFF) and code
+  points above U+10FFFF.
+  @param str String to check
+  @return true if the string is valid, false otherwise
+*/
 bool
 isValidUtf8(const std::string &str)
 {
@@ -92,6 +122,7 @@ isValidUtf8(const std::string &str)
     else {
       return false;
     }
+    // Every continuation byte must be inside the string
     if (i + (size_t) extra >= n) {
       return false; // Truncated sequence
     }
@@ -118,6 +149,13 @@ isValidUtf8(const std::string &str)
 // Writers
 //
 
+/*!
+  Append an MQTT variable byte integer: seven bits per byte, least
+  significant group first, bit 7 set when more bytes follow. Values up to
+  268435455 use at most four bytes.
+  @param out String the encoded integer is appended to
+  @param value Value to encode
+*/
 void
 writeVarInt(std::string &out, uint32_t value)
 {
@@ -133,12 +171,17 @@ writeVarInt(std::string &out, uint32_t value)
 
 namespace {
 
+// Big-endian writers for the fixed size MQTT data types. Each appends the
+// value to the string o.
+
+/// Append one byte
 void
 w8(std::string &o, uint8_t v)
 {
   o.push_back((char) v);
 }
 
+/// Append a two byte integer, most significant byte first
 void
 w16(std::string &o, uint16_t v)
 {
@@ -146,6 +189,7 @@ w16(std::string &o, uint16_t v)
   o.push_back((char) (v & 0xff));
 }
 
+/// Append a four byte integer, most significant byte first
 void
 w32(std::string &o, uint32_t v)
 {
@@ -155,6 +199,11 @@ w32(std::string &o, uint32_t v)
   o.push_back((char) (v & 0xff));
 }
 
+/*!
+  Append a UTF-8 string or binary data field: a two byte length followed by
+  the bytes. The length field is 16 bits, so s must be shorter than 65536
+  bytes or the field will not match the data.
+*/
 void
 wstr(std::string &o, const std::string &s)
 {
@@ -162,6 +211,7 @@ wstr(std::string &o, const std::string &s)
   o += s;
 }
 
+/// Number of bytes writeVarInt() uses for a value
 size_t
 varIntSize(uint32_t v)
 {
@@ -177,6 +227,14 @@ varIntSize(uint32_t v)
   return 4;
 }
 
+/*!
+  Encode an MQTT 5 property block: the property length as a variable byte
+  integer followed by each property that is present (identifier, value).
+  Absent (empty optional) properties are left out; user properties and
+  subscription identifiers may occur several times.
+  @param p Properties to encode
+  @return The encoded block, ready to be appended to a variable header
+*/
 std::string
 encodeProperties(const Properties &p)
 {
@@ -296,6 +354,13 @@ encodeProperties(const Properties &p)
   return out;
 }
 
+/*!
+  Build a complete control packet from the first header byte (packet type
+  in the high nibble, flags in the low nibble) and the packet body.
+  @param typeAndFlags First byte of the fixed header
+  @param body Variable header and payload
+  @return The packet with the remaining length filled in
+*/
 std::string
 packet(uint8_t typeAndFlags, const std::string &body)
 {
@@ -310,13 +375,25 @@ packet(uint8_t typeAndFlags, const std::string &body)
 // Reader
 //
 
+/*!
+  Bounds checked reader over a packet body.
+
+  Every read returns false when the data ends before the item does, so the
+  decoders can simply chain reads with && and report a malformed packet when
+  any of them fails. After a failed read the position is unspecified (a
+  length may already have been consumed); the decoders stop at the first
+  failure. The reader keeps a reference to the data, which must outlive it.
+*/
 class Reader {
 public:
   explicit Reader(const std::string &d) : m_d(d) {}
 
+  /// Number of unread bytes
   size_t left(void) const { return m_d.size() - m_pos; }
+  /// True when all bytes have been read
   bool atEnd(void) const { return m_pos >= m_d.size(); }
 
+  /// Read one byte
   bool r8(uint8_t &v)
   {
     if (left() < 1) {
@@ -326,6 +403,7 @@ public:
     return true;
   }
 
+  /// Read a big-endian two byte integer
   bool r16(uint16_t &v)
   {
     if (left() < 2) {
@@ -336,6 +414,7 @@ public:
     return true;
   }
 
+  /// Read a big-endian four byte integer
   bool r32(uint32_t &v)
   {
     if (left() < 4) {
@@ -347,6 +426,10 @@ public:
     return true;
   }
 
+  /*!
+    Read a variable byte integer. Fails on a truncated integer and on one
+    that is longer than the four bytes the specification allows.
+  */
   bool varInt(uint32_t &v)
   {
     v                 = 0;
@@ -365,6 +448,7 @@ public:
     return false;
   }
 
+  /// Read a binary data field (two byte length and the bytes)
   bool binary(std::string &s)
   {
     uint16_t len;
@@ -376,8 +460,10 @@ public:
     return true;
   }
 
+  /// Read a UTF-8 string field and check that it is valid UTF-8
   bool utf8(std::string &s) { return binary(s) && isValidUtf8(s); }
 
+  /// Take all remaining bytes (a PUBLISH payload)
   std::string rest(void)
   {
     std::string s = m_d.substr(m_pos);
@@ -385,6 +471,7 @@ public:
     return s;
   }
 
+  /// Take the next len bytes (a property block) as a string of its own
   bool sub(size_t len, std::string &out)
   {
     if (left() < len) {
@@ -400,10 +487,19 @@ private:
   size_t m_pos = 0;
 };
 
-// Contexts a property may appear in: bit (1 << packet type), bit 0 = will
+// Contexts a property may appear in: bit (1 << packet type), bit 0 = will.
+// Packet type 0 is reserved, so bit 0 is free to stand for the will
+// properties in a CONNECT payload.
 const uint32_t CTX_WILL = 1u << 0;
 #define CTX(t) (1u << (t))
 
+/*!
+  The packets a property may appear in, according to table 2-4 in the
+  MQTT 5 specification.
+  @param id Property identifier
+  @return Bit mask of contexts (CTX(type) and CTX_WILL); 0 for an unknown
+          identifier
+*/
 uint32_t
 allowedContexts(uint8_t id)
 {
@@ -454,6 +550,12 @@ allowedContexts(uint8_t id)
   }
 }
 
+/*!
+  Store a property value, refusing a second copy of the same property.
+  Most properties may appear at most once in a packet; a duplicate is a
+  protocol error.
+  @return true if stored, false (err filled in) on a duplicate
+*/
 template<typename T>
 bool
 setOnce(std::optional<T> &slot, T value, DecodeError &err)
@@ -467,6 +569,7 @@ setOnce(std::optional<T> &slot, T value, DecodeError &err)
   return true;
 }
 
+/// Check a byte property that may only be 0 or 1
 bool
 bool01(uint8_t v, DecodeError &err)
 {
@@ -478,6 +581,19 @@ bool01(uint8_t v, DecodeError &err)
   return true;
 }
 
+/*!
+  Decode an MQTT 5 property block.
+
+  The block is first cut out with its length, so a property can never read
+  into the fields that follow it. Each property is checked against the
+  packet it appears in, decoded with the type the specification gives it
+  and range checked.
+  @param r Reader positioned at the property length
+  @param context Packet the block belongs to (CTX(type) or CTX_WILL)
+  @param p Receives the decoded properties
+  @param err Receives the reason code and text on failure
+  @return true on success
+*/
 bool
 decodeProperties(Reader &r, uint32_t context, Properties &p, DecodeError &err)
 {
@@ -500,6 +616,8 @@ decodeProperties(Reader &r, uint32_t context, Properties &p, DecodeError &err)
     }
     uint8_t id = (uint8_t) id32;
     if (!(allowedContexts(id) & context)) {
+      // An unknown identifier makes the packet malformed; a known one in the
+      // wrong packet is a protocol error
       err.reason = (allowedContexts(id) == 0) ? RC_MALFORMED_PACKET : RC_PROTOCOL_ERROR;
       err.text   = "Property not allowed in this packet";
       return false;
@@ -532,6 +650,8 @@ decodeProperties(Reader &r, uint32_t context, Properties &p, DecodeError &err)
           err.text   = "Subscription identifier 0";
           return false;
         }
+        // A PUBLISH may carry several subscription identifiers (one for every
+        // matching subscription), a SUBSCRIBE only one
         if (ok && (context & CTX(SUBSCRIBE)) && !p.subscriptionIds.empty()) {
           err.reason = RC_PROTOCOL_ERROR;
           err.text   = "Duplicate property";
@@ -633,6 +753,10 @@ decodeProperties(Reader &r, uint32_t context, Properties &p, DecodeError &err)
   return true;
 }
 
+/*!
+  Fill in a decode error and return false, so a decoder can write
+  "return fail(err, ...)".
+*/
 bool
 fail(DecodeError &err, const char *text, uint8_t reason = RC_MALFORMED_PACKET)
 {
@@ -647,6 +771,17 @@ fail(DecodeError &err, const char *text, uint8_t reason = RC_MALFORMED_PACKET)
 // FrameDecoder
 //
 
+/*!
+  Take the next whole control packet from the buffered bytes.
+
+  The remaining length is parsed directly from the buffer; nothing is
+  removed until the whole packet has arrived. A remaining length longer
+  than four bytes is malformed, and a packet larger than the configured
+  maximum is refused before its body has been received, so a peer can not
+  make the broker buffer an oversized packet.
+  @param packet Receives the packet when PACKET is returned
+  @return PACKET, NEED_MORE (wait for more data), MALFORMED or TOO_LARGE
+*/
 FrameDecoder::Result
 FrameDecoder::next(RawPacket &packet)
 {
@@ -681,6 +816,7 @@ FrameDecoder::next(RawPacket &packet)
   packet.flags  = first & 0x0F;
   packet.body.assign(m_buf, pos, len);
   m_buf.erase(0, pos + len);
+  // Packet type 0 is reserved
   if (packet.type == 0) {
     return MALFORMED;
   }
@@ -691,6 +827,16 @@ FrameDecoder::next(RawPacket &packet)
 // Decoders
 //
 
+/*!
+  Decode a CONNECT packet.
+
+  Accepts MQTT 3.1 ("MQIsdp", level 3), 3.1.1 ("MQTT", level 4) and
+  5.0 ("MQTT", level 5). The connect flags are checked as the
+  specifications require: the reserved bit must be clear, will QoS and will
+  retain need the will flag, and before MQTT 5 a password needs a user
+  name. The payload fields are read in the order the flags announce them
+  and no bytes may follow.
+*/
 bool
 decodeConnect(const RawPacket &raw, ConnectPacket &pkt, DecodeError &err)
 {
@@ -721,6 +867,8 @@ decodeConnect(const RawPacket &raw, ConnectPacket &pkt, DecodeError &err)
   if (flags & 0x01) {
     return fail(err, "Reserved connect flag set");
   }
+  // Connect flags: bit 1 clean start/session, bit 2 will, bits 3-4 will QoS,
+  // bit 5 will retain, bit 6 password, bit 7 user name
   pkt.cleanStart    = (flags & 0x02) != 0;
   bool willFlag     = (flags & 0x04) != 0;
   uint8_t willQos   = (flags >> 3) & 0x03;
@@ -781,6 +929,14 @@ decodeConnect(const RawPacket &raw, ConnectPacket &pkt, DecodeError &err)
   return true;
 }
 
+/*!
+  Decode a PUBLISH packet. The fixed header flags hold DUP (bit 3), QoS
+  (bits 1-2) and RETAIN (bit 0). A packet identifier is present only for
+  QoS 1 and 2 and may not be 0. The payload is everything after the
+  variable header.
+  @param fromClient True when the packet comes from a client; clients may
+                    not send subscription identifiers
+*/
 bool
 decodePublish(const RawPacket &raw, uint8_t version, PublishPacket &pkt, DecodeError &err, bool fromClient)
 {
@@ -814,6 +970,11 @@ decodePublish(const RawPacket &raw, uint8_t version, PublishPacket &pkt, DecodeE
   return true;
 }
 
+/*!
+  Decode PUBACK, PUBREC, PUBREL or PUBCOMP. PUBREL must have the flags 0010,
+  the others 0000. In MQTT 5 the reason code and the properties may be left
+  out, which means success and no properties.
+*/
 bool
 decodeAck(const RawPacket &raw, uint8_t version, AckPacket &pkt, DecodeError &err)
 {
@@ -842,6 +1003,12 @@ decodeAck(const RawPacket &raw, uint8_t version, AckPacket &pkt, DecodeError &er
   return true;
 }
 
+/*!
+  Decode a SUBSCRIBE packet: packet identifier, properties (MQTT 5) and one
+  or more topic filters, each followed by its subscription options. In 3.x
+  only the QoS bits may be set; MQTT 5 adds No Local, Retain As Published
+  and Retain Handling. At least one filter is required.
+*/
 bool
 decodeSubscribe(const RawPacket &raw, uint8_t version, SubscribePacket &pkt, DecodeError &err)
 {
@@ -884,6 +1051,10 @@ decodeSubscribe(const RawPacket &raw, uint8_t version, SubscribePacket &pkt, Dec
   return true;
 }
 
+/*!
+  Decode an UNSUBSCRIBE packet: packet identifier, properties (MQTT 5) and
+  one or more topic filters.
+*/
 bool
 decodeUnsubscribe(const RawPacket &raw, uint8_t version, UnsubscribePacket &pkt, DecodeError &err)
 {
@@ -910,6 +1081,10 @@ decodeUnsubscribe(const RawPacket &raw, uint8_t version, UnsubscribePacket &pkt,
   return true;
 }
 
+/*!
+  Decode a DISCONNECT packet. Before MQTT 5 it has no body; in MQTT 5 the
+  reason code and properties are optional.
+*/
 bool
 decodeDisconnect(const RawPacket &raw, uint8_t version, DisconnectPacket &pkt, DecodeError &err)
 {
@@ -934,6 +1109,10 @@ decodeDisconnect(const RawPacket &raw, uint8_t version, DisconnectPacket &pkt, D
   return true;
 }
 
+/*!
+  Decode an MQTT 5 AUTH packet (enhanced authentication). The reason code
+  and the properties are optional.
+*/
 bool
 decodeAuth(const RawPacket &raw, AuthPacket &pkt, DecodeError &err)
 {
@@ -956,6 +1135,10 @@ decodeAuth(const RawPacket &raw, AuthPacket &pkt, DecodeError &err)
   return true;
 }
 
+/*!
+  Decode a CONNACK packet, as seen by a client (the bridge and the tests).
+  For 3.x the reason field holds the 3.x return code.
+*/
 bool
 decodeConnack(const RawPacket &raw, uint8_t version, ConnackPacket &pkt, DecodeError &err)
 {
@@ -978,6 +1161,10 @@ decodeConnack(const RawPacket &raw, uint8_t version, ConnackPacket &pkt, DecodeE
 // Encoders
 //
 
+/*!
+  Build a CONNACK. reason is always an MQTT 5 reason code; for 3.x clients it
+  is mapped to a return code and the properties are left out.
+*/
 std::string
 encodeConnack(uint8_t version, bool sessionPresent, uint8_t reason, const Properties &props)
 {
@@ -993,6 +1180,10 @@ encodeConnack(uint8_t version, bool sessionPresent, uint8_t reason, const Proper
   return packet(CONNACK << 4, b);
 }
 
+/*!
+  Build a PUBLISH packet for a client of the given protocol version. The
+  properties are written only for MQTT 5 clients.
+*/
 std::string
 encodePublish(uint8_t version, const PublishPacket &pkt)
 {
@@ -1009,6 +1200,11 @@ encodePublish(uint8_t version, const PublishPacket &pkt)
   return packet(first, b);
 }
 
+/*!
+  The size encodePublish() would produce, without building the packet.
+  Used to check a message against the client's maximum packet size before
+  it is sent.
+*/
 size_t
 publishPacketSize(uint8_t version, const PublishPacket &pkt)
 {
@@ -1019,6 +1215,11 @@ publishPacketSize(uint8_t version, const PublishPacket &pkt)
   return 1 + varIntSize((uint32_t) len) + len;
 }
 
+/*!
+  Build PUBACK, PUBREC, PUBREL or PUBCOMP. In MQTT 5 the reason code is left
+  out when it is success and there are no properties, the shortest form the
+  specification allows.
+*/
 std::string
 encodeAck(uint8_t version, const AckPacket &pkt)
 {
@@ -1036,6 +1237,10 @@ encodeAck(uint8_t version, const AckPacket &pkt)
   return packet((uint8_t) ((pkt.type << 4) | (pkt.type == PUBREL ? 2 : 0)), b);
 }
 
+/*!
+  Build a SUBACK with one reason code per requested filter, in the order of
+  the request.
+*/
 std::string
 encodeSuback(uint8_t version, uint16_t packetId, const std::vector<uint8_t> &codes, const Properties &props)
 {
@@ -1051,6 +1256,10 @@ encodeSuback(uint8_t version, uint16_t packetId, const std::vector<uint8_t> &cod
   return packet(SUBACK << 4, b);
 }
 
+/*!
+  Build an UNSUBACK. Only MQTT 5 carries reason codes; a 3.x UNSUBACK holds
+  only the packet identifier.
+*/
 std::string
 encodeUnsuback(uint8_t version, uint16_t packetId, const std::vector<uint8_t> &codes, const Properties &props)
 {
@@ -1065,12 +1274,18 @@ encodeUnsuback(uint8_t version, uint16_t packetId, const std::vector<uint8_t> &c
   return packet(UNSUBACK << 4, b);
 }
 
+/// Build a PINGRESP (no body)
 std::string
 encodePingresp(void)
 {
   return packet(PINGRESP << 4, "");
 }
 
+/*!
+  Build a DISCONNECT sent by the server. Only MQTT 5 has a server sent
+  DISCONNECT; for 3.x the packet has no body and callers normally just close
+  the connection.
+*/
 std::string
 encodeDisconnect(uint8_t version, uint8_t reason, const Properties &props)
 {
@@ -1082,6 +1297,7 @@ encodeDisconnect(uint8_t version, uint8_t reason, const Properties &props)
   return packet(DISCONNECT << 4, b);
 }
 
+/// Build an MQTT 5 AUTH packet (enhanced authentication exchange)
 std::string
 encodeAuth(uint8_t reason, const Properties &props)
 {
@@ -1091,6 +1307,12 @@ encodeAuth(uint8_t reason, const Properties &props)
   return packet(AUTH << 4, b);
 }
 
+/*!
+  Build a CONNECT packet (used by the bridge and the tests). The flags are
+  derived from the fields that are present, and the payload fields are
+  written in the order the specification gives: client identifier, will
+  properties, will topic, will payload, user name and password.
+*/
 std::string
 encodeConnect(const ConnectPacket &pkt)
 {
@@ -1132,6 +1354,7 @@ encodeConnect(const ConnectPacket &pkt)
   return packet(CONNECT << 4, b);
 }
 
+/// Build a SUBSCRIBE packet (bridge and tests)
 std::string
 encodeSubscribe(uint8_t version, const SubscribePacket &pkt)
 {
@@ -1151,6 +1374,7 @@ encodeSubscribe(uint8_t version, const SubscribePacket &pkt)
   return packet((SUBSCRIBE << 4) | 2, b);
 }
 
+/// Build an UNSUBSCRIBE packet (bridge and tests)
 std::string
 encodeUnsubscribe(uint8_t version, const UnsubscribePacket &pkt)
 {
@@ -1165,12 +1389,14 @@ encodeUnsubscribe(uint8_t version, const UnsubscribePacket &pkt)
   return packet((UNSUBSCRIBE << 4) | 2, b);
 }
 
+/// Build a PINGREQ (no body)
 std::string
 encodePingreq(void)
 {
   return packet(PINGREQ << 4, "");
 }
 
+/// Build a DISCONNECT sent by a client. The format is the same as the server's.
 std::string
 encodeClientDisconnect(uint8_t version, uint8_t reason, const Properties &props)
 {

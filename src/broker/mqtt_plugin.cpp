@@ -24,6 +24,21 @@
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+
+// Native broker plugins (shared libraries with the C interface in
+// vscp_broker_plugin.h, versions 1 and 2) and the API the broker offers
+// them.
+//
+// A plugin exports vscp_broker_plugin_version() and any of the hook
+// functions; the hooks it has decide which broker events it is called for.
+// Hooks get C views (vscp_broker_client, vscp_broker_message) of the
+// broker's own objects. The views point into those objects and are valid
+// only during the call. Their "internal" field leads back to the C++
+// object, which is how the API functions (set topic, set payload, ...)
+// change a message in place.
+//
 
 #ifdef WIN32
 #include <windows.h>
@@ -49,9 +64,13 @@ namespace vscpbroker {
 // PluginHost
 //
 
+// PluginHost lets plugins act on the running broker from any thread. The
+// broker pointer is set when the broker starts and cleared before it is
+// destroyed; every action is posted to the broker thread.
 std::mutex PluginHost::s_mutex;
 Broker *PluginHost::s_broker = nullptr;
 
+/// Set the broker plugins act on (nullptr while there is none)
 void
 PluginHost::set(Broker *broker)
 {
@@ -59,6 +78,10 @@ PluginHost::set(Broker *broker)
   s_broker = broker;
 }
 
+/*!
+  Publish a message as the broker (no client, no ACL check).
+  @return false for an invalid topic or when no broker is running
+*/
 bool
 PluginHost::publish(const Message &msg)
 {
@@ -74,6 +97,7 @@ PluginHost::publish(const Message &msg)
   return true;
 }
 
+/// Send a message to one client only, if it is connected
 bool
 PluginHost::publishTo(const std::string &clientId, const Message &msg)
 {
@@ -89,6 +113,7 @@ PluginHost::publishTo(const std::string &clientId, const Message &msg)
   return true;
 }
 
+/// Disconnect a client by client identifier
 bool
 PluginHost::kickClient(const std::string &clientId)
 {
@@ -101,6 +126,7 @@ PluginHost::kickClient(const std::string &clientId)
   return true;
 }
 
+/// Disconnect every client logged in as a user
 bool
 PluginHost::kickUser(const std::string &username)
 {
@@ -113,6 +139,10 @@ PluginHost::kickUser(const std::string &username)
   return true;
 }
 
+/*!
+  The hook bit for a hook name in a plugin's "hooks" configuration list.
+  @return The HOOK_xxx bit, 0 for an unknown name
+*/
 unsigned
 pluginHookBit(const std::string &name)
 {
@@ -131,18 +161,28 @@ pluginHookBit(const std::string &name)
 
 namespace {
 
+/*!
+  A client as a plugin sees it, together with the C++ object it was made
+  from. editable is set only in the connecting hook, where the plugin may
+  change the user name.
+*/
 struct ClientBox {
   vscp_broker_client c;
   const ExtClient *ec = nullptr;
   ExtClient *editable = nullptr; // Connecting only
 };
 
+/*!
+  A message as a plugin sees it. em is set in the message hooks, where the
+  plugin may change the message; ro is used for a read-only message.
+*/
 struct MessageBox {
   vscp_broker_message m;
   ExtMessage *em = nullptr; // In the message hooks: may be changed
   const Message *ro = nullptr;
 };
 
+/// Fill a client view; the strings point into ec, which must outlive the call
 void
 fillClient(ClientBox &box, const ExtClient &ec)
 {
@@ -162,6 +202,7 @@ fillClient(ClientBox &box, const ExtClient &ec)
   box.c.internal          = &box;
 }
 
+/// (Re)point a message view at the message, after it was created or changed
 void
 refreshMessage(MessageBox &box)
 {
@@ -175,6 +216,7 @@ refreshMessage(MessageBox &box)
   box.m.internal            = &box;
 }
 
+/// Fill a message view for an editable message
 void
 fillMessage(MessageBox &box, ExtMessage &em)
 {
@@ -183,6 +225,7 @@ fillMessage(MessageBox &box, ExtMessage &em)
   refreshMessage(box);
 }
 
+/// The box behind a message view, if the message may be changed in this hook
 MessageBox *
 editableBox(vscp_broker_message *msg)
 {
@@ -193,8 +236,10 @@ editableBox(vscp_broker_message *msg)
   return box->em ? box : nullptr;
 }
 
-// The API functions
+// The API functions (vscp_broker_api). Each checks its arguments, as they
+// come from plugin code; -1 means refused.
 
+/// Write a line to the daemon log at a VSCP_BROKER_LOG_xxx level
 void
 apiLog(int level, const char *text)
 {
@@ -216,6 +261,7 @@ apiLog(int level, const char *text)
   }
 }
 
+/// Publish a message as the broker; the QoS is clamped to 0-2
 int
 apiPublish(const char *topic, const void *payload, int len, int qos, int retain)
 {
@@ -230,18 +276,21 @@ apiPublish(const char *topic, const void *payload, int len, int qos, int retain)
   return PluginHost::publish(m) ? 0 : -1;
 }
 
+/// Disconnect a client by client identifier
 int
 apiKickClient(const char *clientId)
 {
   return clientId && PluginHost::kickClient(clientId) ? 0 : -1;
 }
 
+/// Disconnect all clients of a user
 int
 apiKickUser(const char *username)
 {
   return username && PluginHost::kickUser(username) ? 0 : -1;
 }
 
+/// Change the topic of the message in a message hook
 int
 apiSetTopic(vscp_broker_message *msg, const char *topic)
 {
@@ -254,6 +303,7 @@ apiSetTopic(vscp_broker_message *msg, const char *topic)
   return 0;
 }
 
+/// Change the payload of the message in a message hook
 int
 apiSetPayload(vscp_broker_message *msg, const void *payload, int len)
 {
@@ -266,6 +316,7 @@ apiSetPayload(vscp_broker_message *msg, const void *payload, int len)
   return 0;
 }
 
+/// Change the QoS of the message in a message hook
 int
 apiSetQos(vscp_broker_message *msg, int qos)
 {
@@ -278,6 +329,7 @@ apiSetQos(vscp_broker_message *msg, int qos)
   return 0;
 }
 
+/// Change the retain flag of the message in a message hook
 int
 apiSetRetain(vscp_broker_message *msg, int retain)
 {
@@ -290,6 +342,7 @@ apiSetRetain(vscp_broker_message *msg, int retain)
   return 0;
 }
 
+/// Change the user name of a client in the connecting hook
 int
 apiSetUsername(vscp_broker_client *client, const char *username)
 {
@@ -304,6 +357,7 @@ apiSetUsername(vscp_broker_client *client, const char *username)
   return 0;
 }
 
+/// Set a template variable; a null value removes it
 int
 apiSetVariable(const char *name, const char *value)
 {
@@ -319,6 +373,10 @@ apiSetVariable(const char *name, const char *value)
   return 0;
 }
 
+/*!
+  Get a template variable into buf (truncated and NUL terminated).
+  @return The full length of the value, or -1 if it is not set
+*/
 int
 apiGetVariable(const char *name, char *buf, int buflen)
 {
@@ -334,6 +392,10 @@ apiGetVariable(const char *name, char *buf, int buflen)
   return (int) v.size();
 }
 
+/*!
+  Compile a template for the plugin. Free it with apiTemplateFree().
+  @return The template, or null (the error text in error)
+*/
 vscp_broker_template *
 apiTemplateCompile(const char *text, char *error, int errorlen)
 {
@@ -349,12 +411,19 @@ apiTemplateCompile(const char *text, char *error, int errorlen)
   return (vscp_broker_template *) t;
 }
 
+/// Free a template from apiTemplateCompile()
 void
 apiTemplateFree(vscp_broker_template *tpl)
 {
   delete (Template *) tpl;
 }
 
+/*!
+  Render a template for a client and message (either may be null). The
+  result lives in a per-thread buffer, valid until the next call in the same
+  thread.
+  @param len Receives the length (the result may contain NUL bytes)
+*/
 const char *
 apiTemplateRender(const vscp_broker_template *tpl,
                   const vscp_broker_client *client,
@@ -379,6 +448,7 @@ apiTemplateRender(const vscp_broker_template *tpl,
   return out.c_str();
 }
 
+/// The API table given to version 2 plugins at init
 const vscp_broker_api g_api = {
   2,
   apiLog,
@@ -397,6 +467,7 @@ const vscp_broker_api g_api = {
   apiTemplateRender,
 };
 
+/// Map a plugin return code to an extension decision
 ExtDecision
 toDecision(int rc)
 {
@@ -411,6 +482,7 @@ toDecision(int rc)
 
 } // namespace
 
+/// The API table (for the Mosquitto plugin adapter and the tests)
 const vscp_broker_api *
 Plugin::api(void)
 {
@@ -421,6 +493,7 @@ Plugin::api(void)
 // Plugin
 //
 
+/// Calls the plugin's cleanup (only if its init succeeded) and unloads it
 Plugin::~Plugin()
 {
   if (m_cleanup) {
@@ -435,6 +508,7 @@ Plugin::~Plugin()
   }
 }
 
+/// Look up an exported function of the plugin
 void *
 Plugin::symbol(const char *name)
 {
@@ -445,6 +519,7 @@ Plugin::symbol(const char *name)
 #endif
 }
 
+/// The configured options as the key/value array the plugin gets
 std::vector<vscp_broker_plugin_opt>
 Plugin::optionList(void) const
 {
@@ -455,6 +530,20 @@ Plugin::optionList(void) const
   return opts;
 }
 
+/*!
+  Load a plugin library and initialize it.
+
+  The interface version must be 1 or 2. The hooks the library exports,
+  limited to hookMask (the "hooks" configuration), decide which events it
+  is called for. init() gets the options (and, for version 2, the API
+  table); cleanup() is called later only if init() succeeded.
+  @param path Path of the shared library
+  @param options Options from the configuration
+  @param rights VSCP rights of the users the plugin logs in
+  @param hookMask The hooks the plugin may use
+  @param error Receives a description on failure
+  @return true if the plugin was loaded and initialized
+*/
 bool
 Plugin::load(const std::string &path,
              const std::map<std::string, std::string> &options,
@@ -546,6 +635,10 @@ Plugin::load(const std::string &path,
   return true;
 }
 
+/*!
+  Ask the plugin's basic_auth hook about a login. A user the plugin allows
+  gets the plugin's configured rights.
+*/
 ExtDecision
 Plugin::authenticate(const std::string &clientId,
                      const std::string &username,
@@ -567,6 +660,7 @@ Plugin::authenticate(const std::string &clientId,
   return d;
 }
 
+/// Ask the plugin's acl_check hook about access to a topic
 ExtDecision
 Plugin::aclCheck(const BrokerUser * /*user*/,
                  const std::string &username,
@@ -590,6 +684,7 @@ Plugin::aclCheck(const BrokerUser * /*user*/,
   return toDecision(m_aclCheck(m_userdata, clientId.c_str(), username.c_str(), topic.c_str(), a));
 }
 
+/// on_connecting hook: may refuse the client or change its user name
 ExtDecision
 Plugin::connecting(ExtClient &client)
 {
@@ -602,6 +697,7 @@ Plugin::connecting(ExtClient &client)
   return m_onConnecting(m_userdata, &box.c) == VSCP_BROKER_PLUGIN_DENY ? EXT_DENY : EXT_DEFER;
 }
 
+/// on_connected (version 2) and client_event (version 1) hooks
 void
 Plugin::connected(const ExtClient &client)
 {
@@ -615,6 +711,7 @@ Plugin::connected(const ExtClient &client)
   }
 }
 
+/// on_disconnected (version 2) and client_event (version 1) hooks
 void
 Plugin::disconnected(const ExtClient &client, int reason)
 {
@@ -630,6 +727,7 @@ Plugin::disconnected(const ExtClient &client, int reason)
   }
 }
 
+/// on_subscribe hook: may refuse a subscription
 ExtDecision
 Plugin::subscribe(const ExtClient &client, const std::string &filter, uint8_t qos)
 {
@@ -641,6 +739,7 @@ Plugin::subscribe(const ExtClient &client, const std::string &filter, uint8_t qo
   return m_onSubscribe(m_userdata, &box.c, filter.c_str(), qos) == VSCP_BROKER_PLUGIN_DENY ? EXT_DENY : EXT_DEFER;
 }
 
+/// on_unsubscribe hook: may refuse an unsubscription
 ExtDecision
 Plugin::unsubscribe(const ExtClient &client, const std::string &filter)
 {
@@ -652,6 +751,10 @@ Plugin::unsubscribe(const ExtClient &client, const std::string &filter)
   return m_onUnsubscribe(m_userdata, &box.c, filter.c_str()) == VSCP_BROKER_PLUGIN_DENY ? EXT_DENY : EXT_DEFER;
 }
 
+/*!
+  A message from a client. A version 1 message hook may only drop it; the
+  version 2 on_message_in hook may also change it.
+*/
 ExtDecision
 Plugin::messageIn(const ExtClient &client, ExtMessage &msg)
 {
@@ -679,6 +782,7 @@ Plugin::messageIn(const ExtClient &client, ExtMessage &msg)
   return m_onMessageIn(m_userdata, &cbox.c, &mbox.m) == VSCP_BROKER_PLUGIN_DENY ? EXT_DENY : EXT_DEFER;
 }
 
+/// on_message_out hook: may change or drop the copy for one receiver
 ExtDecision
 Plugin::messageOut(const ExtClient &receiver, ExtMessage &msg)
 {
@@ -692,6 +796,7 @@ Plugin::messageOut(const ExtClient &receiver, ExtMessage &msg)
   return m_onMessageOut(m_userdata, &cbox.c, &mbox.m) == VSCP_BROKER_PLUGIN_DENY ? EXT_DENY : EXT_DEFER;
 }
 
+/// on_tick hook, called about once a second
 void
 Plugin::tick(int64_t nowMs)
 {
@@ -700,6 +805,7 @@ Plugin::tick(int64_t nowMs)
   }
 }
 
+/// on_reload hook (SIGHUP), with the options as they are now
 void
 Plugin::reload(void)
 {

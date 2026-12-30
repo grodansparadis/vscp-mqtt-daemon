@@ -27,6 +27,13 @@
 // SOFTWARE.
 //
 
+// BrokerService: the built-in broker as the daemon runs it. It reads the
+// "broker" part of the configuration, creates the broker, its listeners,
+// bridges and extensions (dynamic security, rewrite rules, plugins),
+// reloads users, ACLs, variables and rewrite rules on SIGHUP without a
+// restart, and answers the $CONTROL topics. It also provides the internal
+// loopback listener and user the daemon's own MQTT clients connect with.
+//
 #ifdef WIN32
 #include <winsock2.h>
 #else
@@ -34,6 +41,7 @@
 #endif
 
 #include "mqtt_service.h"
+#include "mqtt_crypto.h"
 #include "mqtt_plugin.h"
 #include "mqtt_mosquitto_plugin.h"
 #include "mqtt_template.h"
@@ -49,6 +57,15 @@ namespace vscpbroker {
 
 using json = nlohmann::json;
 
+/*!
+  Parse a duration: a number of seconds, or a string of digits with an
+  optional unit s, h, d, w, m (30 days) or y (365 days), as Mosquitto's
+  persistent_client_expiration. An empty string is 0. The result is
+  limited to 0xFFFFFFFE seconds.
+  @param value The configuration value
+  @param seconds Receives the duration in seconds
+  @return false for a negative number or an invalid string
+*/
 bool
 parseDuration(const json &value, uint32_t &seconds)
 {
@@ -75,7 +92,9 @@ parseDuration(const json &value, uint32_t &seconds)
   if (pos == 0) {
     return false;
   }
-  uint64_t n = std::stoull(s.substr(0, pos));
+  // Nineteen digits always fit in 64 bits; std::stoull throws on a longer
+  // number. Anything longer is past the limit in any unit.
+  uint64_t n = pos > 19 ? UINT64_MAX : std::stoull(s.substr(0, pos));
   std::string unit = s.substr(pos);
   uint64_t mult    = 1;
   if (unit.empty() || unit == "s") {
@@ -99,12 +118,17 @@ parseDuration(const json &value, uint32_t &seconds)
   else {
     return false;
   }
-  seconds = (uint32_t) std::min<uint64_t>(n * mult, 0xFFFFFFFE);
+  // Saturate: n * mult could wrap
+  seconds = (n > 0xFFFFFFFEULL / mult) ? 0xFFFFFFFE : (uint32_t) (n * mult);
   return true;
 }
 
 namespace {
 
+// Configuration readers: an absent key leaves out unchanged; a key of the
+// wrong type is an error with the key name in it.
+
+/// Read a number
 template<typename T>
 bool
 getNum(const json &j, const char *key, T &out, std::string &error)
@@ -120,6 +144,7 @@ getNum(const json &j, const char *key, T &out, std::string &error)
   return true;
 }
 
+/// Read a boolean
 bool
 getBool(const json &j, const char *key, bool &out, std::string &error)
 {
@@ -134,6 +159,7 @@ getBool(const json &j, const char *key, bool &out, std::string &error)
   return true;
 }
 
+/// Read a string
 bool
 getStr(const json &j, const char *key, std::string &out, std::string &error)
 {
@@ -148,15 +174,13 @@ getStr(const json &j, const char *key, std::string &out, std::string &error)
   return true;
 }
 
+/// A random 48 character hex secret (the internal user's password)
 std::string
 randomSecret(void)
 {
-  unsigned char b[24];
-  if (RAND_bytes(b, sizeof(b)) != 1) {
-    for (auto &c : b) {
-      c = (unsigned char) (std::chrono::steady_clock::now().time_since_epoch().count() * 2654435761u);
-    }
-  }
+  // crypto::randomBytes() stops the daemon if there is no randomness; a
+  // fallback from the clock would make the internal user's secret guessable
+  std::string b = crypto::randomBytes(24);
   static const char *hex = "0123456789abcdef";
   std::string s;
   for (unsigned char c : b) {
@@ -166,6 +190,7 @@ randomSecret(void)
   return s;
 }
 
+/// The host name, or "vscp" if it can not be read
 std::string
 hostName(void)
 {
@@ -176,6 +201,7 @@ hostName(void)
   return buf;
 }
 
+/// Read the TLS settings of a listener
 bool
 parseTls(const json &t, TlsSettings &tls, std::string &error)
 {
@@ -199,11 +225,23 @@ parseTls(const json &t, TlsSettings &tls, std::string &error)
 
 BrokerService::BrokerService() {}
 
+/// Stops the broker if it runs
 BrokerService::~BrokerService()
 {
   stop();
 }
 
+/*!
+  Read the "broker" object of the configuration: limits and protocol
+  options, users and ACLs, dynamic security, plugins, rewrite rules,
+  variables, listeners (each may have users and ACLs of its own), the
+  internal listener and bridges. Nothing is started.
+  @param b The "broker" object (null: no broker)
+  @param remoteUsers The daemon's "remoteuser" array, used as broker users
+                     unless users-from-config is false
+  @param error Receives a description of the first error
+  @return true if the configuration is valid
+*/
 bool
 BrokerService::configure(const json &b, const json &remoteUsers, std::string &error)
 {
@@ -469,6 +507,9 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
     m_listenerConfigs.push_back(l);
   }
 
+  // The internal user has a random secret and may connect only from the
+  // loopback address; it is kept over reloads so the daemon's clients stay
+  // connected
   // The daemon's own clients: a loopback listener of their own
   {
     ListenerConfig l;
@@ -509,6 +550,11 @@ BrokerService::configure(const json &b, const json &remoteUsers, std::string &er
   return true;
 }
 
+/*!
+  The part of the broker configuration that needs a restart to change:
+  everything except users, ACLs, rewrite rules and variables, which are
+  reloaded in place. Used to tell the user what a reload did not apply.
+*/
 json
 BrokerService::restartOnlyPart(const json &b)
 {
@@ -533,6 +579,12 @@ BrokerService::restartOnlyPart(const json &b)
   return j;
 }
 
+/*!
+  Load users and ACLs into an AuthManager: from the "remoteuser"
+  configuration, a Mosquitto password file, the "acl" array, a Mosquitto
+  ACL file and a PSK file. Each key is taken from primary (a listener)
+  or else from fallback (the broker).
+*/
 bool
 BrokerService::loadAuth(const json &primary,
                         const json &fallback,
@@ -589,6 +641,11 @@ BrokerService::loadAuth(const json &primary,
   return true;
 }
 
+/*!
+  Read one bridge: name, addresses, protocol, credentials, TLS, start type,
+  restart timing, notifications, queue and topics. A topic's
+  prefix + pattern must be a valid filter on both sides.
+*/
 bool
 BrokerService::parseBridge(const json &jb, BridgeConfig &br, std::string &error)
 {
@@ -736,6 +793,17 @@ BrokerService::parseBridge(const json &jb, BridgeConfig &br, std::string &error)
   return true;
 }
 
+/*!
+  Reload on SIGHUP. The new configuration is read into a fresh service
+  first, so an invalid configuration changes nothing. Users, ACLs,
+  variables and rewrite rules are swapped in; extensions get their reload
+  hook in the broker thread. Changes that need a restart are only reported.
+  @param b The new "broker" object
+  @param remoteUsers The new "remoteuser" array
+  @param error Receives a description on failure
+  @param changes Receives what changed but needs a restart (may be null)
+  @return true if the configuration was valid
+*/
 bool
 BrokerService::reload(const json &b, const json &remoteUsers, std::string &error, std::vector<std::string> *changes)
 {
@@ -799,12 +867,21 @@ BrokerService::reload(const json &b, const json &remoteUsers, std::string &error
   return true;
 }
 
+/// The version reported in $SYS/broker/version
 void
 BrokerService::setVersionString(const std::string &version)
 {
   m_settings.versionString = version;
 }
 
+/*!
+  Start the broker: load the extensions in order (dynamic security, rewrite
+  rules, then the plugins as configured), create the broker, restore the
+  saved state, open the listeners and start the bridges. A plugin that
+  fails to load stops the start, so the broker never runs without an
+  access check the configuration asks for.
+  @return true if started (or the broker is disabled)
+*/
 bool
 BrokerService::start(std::string &error)
 {
@@ -926,6 +1003,11 @@ BrokerService::start(std::string &error)
   return true;
 }
 
+/*!
+  Stop the broker in an order that keeps every callback target alive: the
+  network loop (and with it the broker thread) first, then the bridges,
+  then the state is saved and the broker and extensions are destroyed.
+*/
 void
 BrokerService::stop(void)
 {
@@ -955,6 +1037,7 @@ BrokerService::stop(void)
   m_dynsec.reset();
 }
 
+/// Make the configured variables the template variables, removing ones no longer configured
 void
 BrokerService::applyVariables(void)
 {
@@ -971,6 +1054,11 @@ BrokerService::applyVariables(void)
   }
 }
 
+/*!
+  May a client publish to a $CONTROL topic? The daemon itself and VSCP
+  administrators may; otherwise an extension (such as a Mosquitto dynamic
+  security plugin) must allow it.
+*/
 bool
 BrokerService::controlAllowed(const BrokerUser *user,
                               const std::string &username,
@@ -993,6 +1081,12 @@ BrokerService::controlAllowed(const BrokerUser *user,
   return false;
 }
 
+/*!
+  A message to a $CONTROL topic (broker thread): dynamic security, the
+  broker control API ($CONTROL/broker/v1) or a plugin's control topic. As
+  in Mosquitto, a topic nobody serves gets an "endpoint not available"
+  response.
+*/
 void
 BrokerService::handleControl(const BrokerUserPtr &user,
                              const std::string &username,
@@ -1042,6 +1136,11 @@ BrokerService::handleControl(const BrokerUserPtr &user,
   reply(topic + "/response", "{\"error\":\"endpoint not available\"}", 0);
 }
 
+/*!
+  The broker control API, as Mosquitto's $CONTROL/broker/v1: listPlugins
+  and listListeners. Every value is type checked before use.
+  @return The response payload
+*/
 std::string
 BrokerService::brokerControl(const std::string &payload) const
 {
@@ -1125,6 +1224,10 @@ BrokerService::brokerControl(const std::string &payload) const
   return resp.dump();
 }
 
+/*!
+  Called by the network loop (broker thread): the extensions' tick about
+  ten times a second, and the periodic save of the broker state.
+*/
 void
 BrokerService::tickHook(void)
 {
@@ -1156,6 +1259,7 @@ BrokerService::tickHook(void)
   }
 }
 
+/// The port of the internal loopback listener (0 if not running)
 uint16_t
 BrokerService::internalPort(void) const
 {
@@ -1165,6 +1269,10 @@ BrokerService::internalPort(void) const
   return m_server->boundPort((size_t) m_internalListener);
 }
 
+/*!
+  True if a client configuration of the daemon should use the built-in
+  broker: no host, an empty host or the host "internal".
+*/
 bool
 BrokerService::wantsInternal(const json &clientConfig)
 {
@@ -1181,6 +1289,11 @@ BrokerService::wantsInternal(const json &clientConfig)
   return host.empty() || host == "internal";
 }
 
+/*!
+  The connection settings for a daemon client that uses the built-in
+  broker: the internal listener on loopback and, unless the client has a
+  user of its own, the internal user.
+*/
 json
 BrokerService::internalClientConfig(const json &clientConfig) const
 {

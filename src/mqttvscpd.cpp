@@ -26,6 +26,14 @@
 // SOFTWARE.
 //
 
+// mqttvscpd: the VSCP MQTT daemon. main() reads the command line, forks
+// into the background (unless -s), sets up signals and logging, and runs
+// the control object, which loads the drivers, connects to MQTT brokers
+// (or runs the built-in broker) and moves VSCP events between them.
+//
+// Signals: SIGINT, SIGTERM, SIGQUIT and SIGABRT stop the daemon; SIGHUP
+// reloads the users and access rules; SIGPIPE is ignored.
+//
 #ifdef WIN32
 // For getopt
 #define __GNU_LIBRARY__
@@ -87,7 +95,8 @@ char *optarg = nullptr;
 #endif
 
 // Globals for the daemon
-int gbStopDaemon;
+// Set by the signal handlers: 1 when the daemon is asked to stop for good
+volatile sig_atomic_t gbStopDaemon = 0;
 bool gbDontRunAsDaemon = false;
 
 // The default random encryption key
@@ -98,13 +107,35 @@ uint8_t __vscp_key[32] = { 0x2d, 0xbb, 0x07, 0x9a, 0x38, 0x98, 0x5a, 0xf0, 0x0e,
 // Control object
 CControlObject *gpobj;
 
+#ifndef WIN32
+// The pid file, written when the daemon forks into the background. Its own
+// name: vscp-tcpip-daemon (vscpd) uses /var/run/vscpd.pid, and the two may
+// run on the same machine.
+static const char *const PID_FILE = "/var/run/mqttvscpd.pid";
+// True once this process wrote the pid file, so only then is it removed
+static bool gbPidFileWritten = false;
+
+// Remove the pid file if this process wrote it
+static void
+removePidFile(void)
+{
+  if (gbPidFileWritten) {
+    unlink(PID_FILE);
+    gbPidFileWritten = false;
+  }
+}
+#endif
+
 // Forward declarations
 void
 copyleft(void);
 void
 help(char *szPrgname);
 
-// Create all missing directories in path (mkdir -p equivalent)
+/*!
+  Create all missing directories in path, as mkdir -p (mode 0755).
+  @return false if a directory could not be created
+*/
 static bool
 createDirectoryRecursive(const std::string &path)
 {
@@ -136,14 +167,40 @@ createDirectoryRecursive(const std::string &path)
   return true;
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// Signal handlers
+//
+// Only async-signal-safe work is done here: a fixed message is written with
+// write(2) (fprintf and strerror are not safe in a signal handler and can
+// deadlock if the signal arrives while another thread holds the stdio lock),
+// and atomic flags are set. The main loop does the actual work. The handlers
+// are installed before the control object exists, so it may be null.
+//
+
+#ifndef WIN32
+static void
+signalMessage(const char *msg, size_t len)
+{
+  ssize_t rv = ::write(STDERR_FILENO, msg, len);
+  (void) rv; // Nothing can be done about a failed write here
+}
+#endif
+
+/// SIGINT, SIGTERM, SIGQUIT, SIGABRT: stop the daemon
 void
 _sighandlerStop(int /*sig*/)
 {
-  fprintf(stderr, "mqttvscpd: signal received, forced to stop.\n");
-  gpobj->m_bQuit = true;
-  gbStopDaemon   = true;
+#ifndef WIN32
+  static const char msg[] = "mqttvscpd: signal received, stopping.\n";
+  signalMessage(msg, sizeof(msg) - 1);
+#endif
+  gbStopDaemon = 1;
+  if (nullptr != gpobj) {
+    gpobj->m_bQuit = true;
+  }
 }
 
+/// SIGHUP: reload the users and access rules
 void
 _sighandlerReload(int /*sig*/)
 {
@@ -153,15 +210,28 @@ _sighandlerReload(int /*sig*/)
   }
 }
 
+/// Stop with the intent to restart. Not installed for any signal at
+/// present, and main() does not restart.
 void
 _sighandlerRestart(int /*sig*/)
 {
-  fprintf(stderr, "mqttvscpd: signal received, restart. %s\n", strerror(errno));
-  gpobj->m_bQuit = true;
-  gbStopDaemon   = false;
+#ifndef WIN32
+  static const char msg[] = "mqttvscpd: signal received, restart.\n";
+  signalMessage(msg, sizeof(msg) - 1);
+#endif
+  gbStopDaemon = 0;
+  if (nullptr != gpobj) {
+    gpobj->m_bQuit = true;
+  }
 }
 
 #ifndef WIN32
+/*!
+  Fork into the background and start a new session (not with -s). The
+  standard streams go to /dev/null and the umask is 077.
+  @param sid Receives the session id (0 with -s)
+  @return false if the fork or setsid failed
+*/
 static bool
 daemonize(pid_t *sid)
 {
@@ -207,6 +277,7 @@ daemonize(pid_t *sid)
   return true;
 }
 
+/// Write the process id to path
 static bool
 writePidFile(const char *path, pid_t sid)
 {
@@ -220,6 +291,7 @@ writePidFile(const char *path, pid_t sid)
   return true;
 }
 
+/// Install the signal handlers (see the top of the file)
 static void
 setupSignalHandlers()
 {
@@ -263,6 +335,12 @@ setupSignalHandlers()
 // The one and only app. object
 //
 
+/*!
+  Options: -s do not fork, -c configuration file, -r root folder, -k the
+  32 byte encryption key in hex, -d debug flags (logged only), -g print
+  the license, -v print the version, -h help.
+  @return EXIT_SUCCESS after an orderly stop
+*/
 int
 main(int argc, char **argv)
 {
@@ -299,7 +377,7 @@ main(int argc, char **argv)
 #endif
   
 
-  gbStopDaemon = false;
+  gbStopDaemon = 0;
 
   while ((opt = getopt(argc, argv, "d:c:r:k:hgsv")) != -1) {
     switch (opt) {
@@ -355,11 +433,12 @@ main(int argc, char **argv)
   }
 
   if (!gbDontRunAsDaemon) {
-    if (!writePidFile("/var/run/vscpd.pid", sid)) {
-      console->warn("Writing pid file failed (access rights?).");
+    if (!writePidFile(PID_FILE, sid)) {
+      console->warn("Writing pid file {} failed (access rights?).", PID_FILE);
     }
     else {
-      console->debug("Writing pid file [/var/run/vscpd.pid] sid={}", static_cast<unsigned int>(sid));
+      gbPidFileWritten = true;
+      console->debug("Writing pid file [{}] sid={}", PID_FILE, static_cast<unsigned int>(sid));
     }
   }
 #endif // WIN32
@@ -370,8 +449,6 @@ main(int argc, char **argv)
     if (-1 == chdir("/var/lib/vscp/mqttvscpd")) {
       console->warn("Unable to chdir to home folder [/var/lib/vscp/mqttvscpd] errno={}", errno);
     }
-
-    unlink("/var/run/vscpd.pid");
   }
 
   setupSignalHandlers();
@@ -383,7 +460,7 @@ main(int argc, char **argv)
   if (!gpobj->init(strcfgfile, rootFolder)) {
     console->critical("Can't initialize daemon. Exiting.\n");
 #ifndef WIN32
-    unlink("/var/run/vscpd.pid");
+    removePidFile();
 #endif
     spdlog::drop_all();
     spdlog::shutdown();
@@ -458,7 +535,7 @@ main(int argc, char **argv)
   if (!gpobj->run()) {
     console->critical("mqttvscpd: Unable to start the vscpd application. Exiting.");
 #ifndef WIN32
-    unlink("/var/run/vscpd.pid");
+    removePidFile();
 #endif
     spdlog::drop_all();
     spdlog::shutdown();
@@ -478,7 +555,7 @@ main(int argc, char **argv)
   delete gpobj;
 
 #ifndef WIN32
-  unlink("/var/run/vscp/vscpd.pid");
+  removePidFile();
 #endif
   gpobj = NULL;
 
@@ -493,6 +570,7 @@ main(int argc, char **argv)
 ///////////////////////////////////////////////////////////////////////////////
 // copyleft
 
+/// Print the license (-g)
 void
 copyleft(void)
 {
@@ -542,6 +620,7 @@ copyleft(void)
 ///////////////////////////////////////////////////////////////////////////////
 // help
 
+/// Print the command line help (-h)
 void
 help(char *szPrgname)
 {

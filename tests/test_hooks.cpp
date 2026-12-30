@@ -315,6 +315,46 @@ TEST_F(HookBrokerTest, RewriteInAndOut)
   auth.setExtensions({});
 }
 
+// A client identifier is up to 65535 bytes and std::regex recurses per
+// character, so a long one crashed the broker in a rule's ".*" pattern.
+// It is not matched; the message is dropped instead (fail closed).
+TEST_F(HookBrokerTest, RewriteLongClientId)
+{
+  auto rw = std::make_shared<Rewriter>();
+  std::string error;
+  ASSERT_TRUE(rw->configure(json::parse(R"([
+      { "topic": "a/#", "clientid": ".*x", "drop": true }
+    ])"),
+                            error))
+    << error;
+  auth.setExtensions({ rw });
+  make();
+
+  Client sub(*broker, &listener, MQTT_V5);
+  ASSERT_EQ(sub.connect("s"), 0);
+  EXPECT_EQ(sub.subscribe("#"), std::vector<uint8_t>{ 0 });
+
+  PublishPacket p;
+  AckPacket a;
+  Client shortId(*broker, &listener, MQTT_V5);
+  ASSERT_EQ(shortId.connect("short"), 0);
+  shortId.publish("a/1", "v", 1);
+  ASSERT_TRUE(shortId.nextAck(PUBACK, a));
+  EXPECT_EQ(a.reason, RC_SUCCESS);
+  ASSERT_TRUE(sub.nextPublish(p));
+
+  Client longId(*broker, &listener, MQTT_V5);
+  ASSERT_EQ(longId.connect(std::string(65000, 'a')), 0);
+  longId.publish("a/1", "v", 1);
+  ASSERT_TRUE(longId.nextAck(PUBACK, a));
+  EXPECT_EQ(a.reason, RC_NOT_AUTHORIZED);
+  EXPECT_FALSE(sub.nextPublish(p));
+  // Other topics are not affected
+  longId.publish("b/1", "v", 1);
+  ASSERT_TRUE(longId.nextAck(PUBACK, a));
+  EXPECT_EQ(a.reason, RC_SUCCESS);
+  auth.setExtensions({});
+}
 ///////////////////////////////////////////////////////////////////////////////
 // Version 2 plugins
 //

@@ -27,6 +27,21 @@
 // SOFTWARE.
 //
 
+// SCRAM-SHA-512 (RFC 5802 with SHA-512) for MQTT 5 enhanced authentication.
+//
+// The exchange has two round trips:
+//   client-first  "n,,n=user,r=cnonce"
+//   server-first  "r=cnonce+snonce,s=salt,i=iterations"
+//   client-final  "c=biws,r=cnonce+snonce,p=proof"
+//   server-final  "v=signature"
+// The server stores only the salted password (the PBKDF2 hash of a "$7$"
+// password), never the password, and the client proves it knows the
+// password without sending it. The server's signature in turn proves to
+// the client that the server knows the salted password.
+//
+// ScramServer is used by the broker, ScramClient by the bridge and the tests.
+// Channel binding is not supported ("n" or "y" in the GS2 header).
+//
 #include "mqtt_scram.h"
 #include "mqtt_crypto.h"
 
@@ -39,7 +54,10 @@ const char *const SCRAM_SHA_512 = "SCRAM-SHA-512";
 
 namespace {
 
-// "a=1,b=2" -> attributes (the first letter of each part)
+/*!
+  Split a SCRAM message "a=1,b=2" into (letter, value) attributes.
+  @return false if a part is not "x=value" or the message is empty
+*/
 bool
 parseAttributes(const std::string &msg, std::vector<std::pair<char, std::string>> &out)
 {
@@ -60,7 +78,11 @@ parseAttributes(const std::string &msg, std::vector<std::pair<char, std::string>
   return !out.empty();
 }
 
-// saslname: "=2C" is ',' and "=3D" is '='
+/*!
+  Decode a saslname, where "=2C" stands for ',' and "=3D" for '='. Any
+  other '=' is an error.
+  @return false for a malformed or empty name
+*/
 bool
 decodeSaslName(const std::string &in, std::string &out)
 {
@@ -85,6 +107,7 @@ decodeSaslName(const std::string &in, std::string &out)
   return !out.empty();
 }
 
+/// Encode a user name as a saslname (',' as "=2C", '=' as "=3D")
 std::string
 encodeSaslName(const std::string &in)
 {
@@ -103,6 +126,7 @@ encodeSaslName(const std::string &in)
   return out;
 }
 
+/// Byte-wise XOR of two strings (the length of a; the proof and signature are the same length)
 std::string
 xorStrings(const std::string &a, const std::string &b)
 {
@@ -113,6 +137,7 @@ xorStrings(const std::string &a, const std::string &b)
   return out;
 }
 
+/// A nonce must be printable ASCII without ','
 bool
 printableNonce(const std::string &n)
 {
@@ -133,6 +158,19 @@ printableNonce(const std::string &n)
 // Server
 //
 
+/*!
+  Handle the client-first-message and build the server-first-message.
+
+  The GS2 header must announce no channel binding. An authorization
+  identity, if given, must be the user itself. The server nonce is the
+  client's nonce followed by 18 random bytes in base64.
+  @param clientFirst The client-first-message (the CONNECT or AUTH
+                     packet's authentication data)
+  @param lookup Gives the salt, iteration count and salted password of a user
+  @param serverFirst Receives the server-first-message
+  @param error Receives a description for the log on failure
+  @return true if the exchange can continue
+*/
 bool
 ScramServer::start(const std::string &clientFirst, const Lookup &lookup, std::string &serverFirst, std::string &error)
 {
@@ -176,10 +214,21 @@ ScramServer::start(const std::string &clientFirst, const Lookup &lookup, std::st
 
   std::string salt;
   int iterations = 0;
+  m_unknownUser  = false;
   if (!lookup(m_user, salt, iterations, m_saltedPassword) || iterations <= 0 || m_saltedPassword.empty()) {
-    error = "SCRAM: unknown user " + m_user + " (or no SCRAM credentials)";
-    return false;
+    // No such user, or one without SCRAM credentials. Answer as for a real
+    // user (RFC 5802, section 9), so a client can not find out which user
+    // names exist: the salt is derived from the name with a secret made at
+    // start, so it is the same every time, and the iteration count is the
+    // one mosquitto_passwd and dynamic security use. The salted password is
+    // random, so no proof can match and finish() refuses the client.
+    static const std::string secret = crypto::randomBytes(32);
+    salt             = crypto::hmacSha512(secret, m_user).substr(0, 12);
+    iterations       = 101;
+    m_saltedPassword = crypto::randomBytes(64);
+    m_unknownUser    = true;
   }
+  // The client's nonce must be repeated in the client-final-message, followed by ours
   m_nonce = clientNonce + crypto::base64Encode(crypto::randomBytes(18));
   m_serverFirst =
     "r=" + m_nonce + ",s=" + crypto::base64Encode(salt) + ",i=" + std::to_string(iterations);
@@ -188,6 +237,18 @@ ScramServer::start(const std::string &clientFirst, const Lookup &lookup, std::st
   return true;
 }
 
+/*!
+  Check the client-final-message and build the server-final-message.
+
+  The channel binding attribute must repeat the GS2 header and the nonce
+  must be the combined nonce from start(). The proof is checked as
+  RFC 5802 describes: ClientKey = proof XOR HMAC(StoredKey, AuthMessage)
+  must hash to StoredKey. A server can be finished only once per start().
+  @param clientFinal The client-final-message
+  @param serverFinal Receives the server-final-message ("v=...")
+  @param error Receives a description for the log on failure
+  @return true if the client proved it knows the password
+*/
 bool
 ScramServer::finish(const std::string &clientFinal, std::string &serverFinal, std::string &error)
 {
@@ -221,14 +282,18 @@ ScramServer::finish(const std::string &clientFinal, std::string &serverFinal, st
     return false;
   }
 
+  // AuthMessage = client-first-bare "," server-first "," client-final without
+  // the proof; StoredKey = H(HMAC(SaltedPassword, "Client Key"))
   std::string authMessage     = m_clientFirstBare + "," + m_serverFirst + "," + withoutProof;
   std::string clientKeyStored = crypto::sha512(crypto::hmacSha512(m_saltedPassword, "Client Key"));
   std::string clientSignature = crypto::hmacSha512(clientKeyStored, authMessage);
   std::string clientKey       = xorStrings(clientProof, clientSignature);
-  if (!crypto::constantTimeEqual(crypto::sha512(clientKey), clientKeyStored)) {
-    error = "SCRAM: wrong password for user " + m_user;
+  if (!crypto::constantTimeEqual(crypto::sha512(clientKey), clientKeyStored) || m_unknownUser) {
+    error = m_unknownUser ? "SCRAM: unknown user " + m_user + " (or no SCRAM credentials)"
+                          : "SCRAM: wrong password for user " + m_user;
     return false;
   }
+  // ServerSignature = HMAC(HMAC(SaltedPassword, "Server Key"), AuthMessage)
   std::string serverKey = crypto::hmacSha512(m_saltedPassword, "Server Key");
   serverFinal           = "v=" + crypto::base64Encode(crypto::hmacSha512(serverKey, authMessage));
   return true;
@@ -238,11 +303,17 @@ ScramServer::finish(const std::string &clientFinal, std::string &serverFinal, st
 // Client
 //
 
+/*!
+  A client exchange for one login.
+  @param user User name
+  @param password The password in clear text
+*/
 ScramClient::ScramClient(const std::string &user, const std::string &password) : m_user(user), m_password(password)
 {
   m_nonce = crypto::base64Encode(crypto::randomBytes(18));
 }
 
+/// The client-first-message, without an authorization identity or channel binding
 std::string
 ScramClient::clientFirst(void)
 {
@@ -250,6 +321,13 @@ ScramClient::clientFirst(void)
   return "n,," + m_clientFirstBare;
 }
 
+/*!
+  Build the client-final-message from the server-first-message. The server
+  nonce must start with ours and add to it.
+  @param serverFirst The server-first-message
+  @param out Receives the client-final-message
+  @return false for a malformed or unacceptable server-first-message
+*/
 bool
 ScramClient::clientFinal(const std::string &serverFirst, std::string &out)
 {
@@ -267,7 +345,9 @@ ScramClient::clientFinal(const std::string &serverFirst, std::string &out)
     return false;
   }
   int iterations = atoi(attrs[2].second.c_str());
-  if (iterations <= 0) {
+  // The same limit as for a password file: a remote server could otherwise
+  // make the bridge run PBKDF2 for hours
+  if (iterations <= 0 || iterations > 10000000) {
     return false;
   }
   m_saltedPassword          = crypto::pbkdf2Sha512(m_password, salt, iterations, 64);
@@ -280,6 +360,10 @@ ScramClient::clientFinal(const std::string &serverFirst, std::string &out)
   return true;
 }
 
+/*!
+  Check the server-final-message. A correct signature shows that the server
+  knows the salted password, so the client is not talking to an impostor.
+*/
 bool
 ScramClient::verifyServer(const std::string &serverFinal) const
 {

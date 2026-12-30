@@ -27,7 +27,17 @@
 // SOFTWARE.
 //
 
+// Broker: the MQTT 3.1, 3.1.1 and 5 protocol engine of the built-in broker.
+// It knows nothing about sockets: MqttServer gives it the bytes of each
+// connection and it answers through the connection's ClientLink. It keeps
+// the sessions (subscriptions, messages in flight and queued), routes
+// messages through the subscription tree, keeps retained messages and
+// wills, checks every step with the AuthManager and its extensions, and
+// publishes $SYS statistics. Everything runs in the network thread; other
+// threads hand work over with post().
+//
 #include "mqtt_broker.h"
+#include "mqtt_crypto.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -37,15 +47,16 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <random>
 
 namespace vscpbroker {
 
 namespace {
 
+// Session expiry that means "never", and the largest packet the protocol allows
 const uint32_t SESSION_NEVER_EXPIRES = 0xFFFFFFFF;
 const uint32_t PROTOCOL_MAX_PACKET   = 268435460; // 1 + 4 + 268435455
 
+/// Base64 encode (binary payloads in the state file)
 std::string
 b64encode(const std::string &in)
 {
@@ -70,6 +81,7 @@ b64encode(const std::string &in)
   return out;
 }
 
+/// Base64 decode; invalid characters are skipped
 std::string
 b64decode(const std::string &in)
 {
@@ -92,18 +104,22 @@ b64decode(const std::string &in)
   return out;
 }
 
+/// n random hex digits (assigned client identifiers)
 std::string
 randomHex(size_t n)
 {
-  static std::mt19937_64 rng(std::random_device{}());
+  // From the cryptographic generator: with a predictable generator a client
+  // could work out the identifiers given to others and take them over
   static const char *hex = "0123456789abcdef";
+  std::string bytes      = crypto::randomBytes(n);
   std::string s;
   for (size_t i = 0; i < n; i++) {
-    s.push_back(hex[rng() & 0x0F]);
+    s.push_back(hex[(unsigned char) bytes[i] & 0x0F]);
   }
   return s;
 }
 
+/// A message as JSON for the state file
 nlohmann::json
 messageToJson(const Message &m)
 {
@@ -140,6 +156,8 @@ messageToJson(const Message &m)
   return j;
 }
 
+/// A message from the state file (throws on values of the wrong type; the
+/// caller catches)
 MessagePtr
 messageFromJson(const nlohmann::json &j)
 {
@@ -178,6 +196,10 @@ messageFromJson(const nlohmann::json &j)
 // Construction
 //
 
+/*!
+  @param settings The broker settings (copied)
+  @param auth The users and ACLs of listeners that have none of their own
+*/
 Broker::Broker(const BrokerSettings &settings, AuthManager &auth) : m_settings(settings), m_auth(auth)
 {
   nowMs = []() {
@@ -193,6 +215,7 @@ Broker::Broker(const BrokerSettings &settings, AuthManager &auth) : m_settings(s
   m_startWall = nowWall();
 }
 
+/// Frees the connections that are still registered
 Broker::~Broker()
 {
   for (auto c : m_connections) {
@@ -204,6 +227,14 @@ Broker::~Broker()
 // Connections
 //
 
+/*!
+  A new network connection (network thread). A listener that already has
+  its maximum number of connections closes it at once.
+  @param link How the broker sends to and closes the connection
+  @param listener The listener it came in on (may be null in tests)
+  @return The broker's state for the connection; give it to dataReceived()
+          and connectionClosed()
+*/
 Broker::Connection *
 Broker::connectionOpened(ClientLink *link, ListenerSettings *listener)
 {
@@ -229,6 +260,10 @@ Broker::connectionOpened(ClientLink *link, ListenerSettings *listener)
   return c;
 }
 
+/*!
+  Bytes from a connection: split into packets and handle each. A malformed
+  or too large packet closes the connection.
+*/
 void
 Broker::dataReceived(Connection *c, const char *data, size_t len)
 {
@@ -260,6 +295,10 @@ Broker::dataReceived(Connection *c, const char *data, size_t len)
   }
 }
 
+/*!
+  The network connection is gone. Without a DISCONNECT before, the will is
+  published. The Connection is freed here.
+*/
 void
 Broker::connectionClosed(Connection *c)
 {
@@ -277,6 +316,7 @@ Broker::connectionClosed(Connection *c)
   delete c;
 }
 
+/// Send an encoded packet and count it
 void
 Broker::write(Connection *c, const std::string &bytes)
 {
@@ -288,6 +328,11 @@ Broker::write(Connection *c, const std::string &bytes)
   c->link->send(bytes);
 }
 
+/*!
+  Close a connection because of an error or an administrative action. An
+  MQTT 5 client gets a DISCONNECT with the reason (and the text, if it asked
+  for problem information).
+*/
 void
 Broker::protocolClose(Connection *c, uint8_t reason, const std::string &text)
 {
@@ -306,13 +351,29 @@ Broker::protocolClose(Connection *c, uint8_t reason, const std::string &text)
   c->link->close();
 }
 
+/*!
+  Refuse a CONNECT: send CONNACK with the reason and close. The text is
+  logged; to the client only a generic text is sent for refused logins.
+*/
 void
 Broker::sendConnackError(Connection *c, uint8_t version, uint8_t reason, const std::string &text)
 {
   spdlog::info("MQTT broker: connection from {} refused: {}", c->link->remoteAddress(), text);
   Properties props;
   if (version == MQTT_V5 && !text.empty()) {
-    props.reasonString = text;
+    // The detailed text of an authentication refusal ("Unknown user x",
+    // "Wrong password for user x", "User x is not allowed to connect from
+    // ...") is for the log only. Sent to a client that has not logged in,
+    // it would tell which user names exist.
+    if (reason == RC_BAD_USERNAME_OR_PASSWORD) {
+      props.reasonString = "Bad user name or password";
+    }
+    else if (reason == RC_NOT_AUTHORIZED) {
+      props.reasonString = "Not authorized";
+    }
+    else {
+      props.reasonString = text;
+    }
   }
   write(c, encodeConnack(version, false, reason, props));
   c->closing = true;
@@ -323,6 +384,11 @@ Broker::sendConnackError(Connection *c, uint8_t version, uint8_t reason, const s
 // handlePacket
 //
 
+/*!
+  Dispatch a packet. Before CONNACK only CONNECT (and AUTH during enhanced
+  authentication) is allowed; after it every client packet type except
+  CONNECT.
+*/
 void
 Broker::handlePacket(Connection *c, const RawPacket &raw)
 {
@@ -393,6 +459,7 @@ namespace {
 const std::string g_empty;
 } // namespace
 
+/// What the extensions learn about a client: from its connection
 ExtClient
 Broker::extClient(const Connection *c, const std::string &clientId, const std::string &username) const
 {
@@ -407,6 +474,7 @@ Broker::extClient(const Connection *c, const std::string &clientId, const std::s
   return ec;
 }
 
+/// What the extensions learn about a client: from its session
 ExtClient
 Broker::extClient(const Session *s) const
 {
@@ -425,6 +493,13 @@ Broker::extClient(const Session *s) const
 // CONNECT
 //
 
+/*!
+  CONNECT: decode, apply the connection limit, let extensions refuse the
+  client or change its user name, then authenticate: an extension's MQTT 5
+  method, SCRAM-SHA-512 (continued in handleAuth), or user name and
+  password (or the client certificate). On success continueConnect() sets
+  up the session.
+*/
 void
 Broker::handleConnect(Connection *c, const RawPacket &raw)
 {
@@ -544,6 +619,16 @@ Broker::handleConnect(Connection *c, const RawPacket &raw)
   continueConnect(c, pkt, auth, certUser.empty() ? pkt.username.value_or("") : certUser, Properties());
 }
 
+/*!
+  The client is authenticated: check its client identifier and will, take
+  over an existing connection with the same identifier, resume or create
+  the session, send CONNACK, and resend what was in flight.
+  @param c The connection
+  @param pkt The CONNECT packet (the client identifier may be assigned)
+  @param auth The authentication result (the user)
+  @param username The user name the client is known by
+  @param authProps Properties for the CONNACK (the last SCRAM message)
+*/
 void
 Broker::continueConnect(Connection *c,
                         ConnectPacket &pkt,
@@ -572,7 +657,9 @@ Broker::continueConnect(Connection *c,
 
   // Will
   if (pkt.will) {
-    if (!isValidTopicName(pkt.will->topic)) {
+    // The mount point is added to the will topic: it must still fit
+    std::string mountPoint = c->listener ? c->listener->mountPoint : "";
+    if (!isValidTopicName(pkt.will->topic) || mountPoint.size() + pkt.will->topic.size() > MAX_TOPIC_LENGTH) {
       sendConnackError(c, v, RC_TOPIC_NAME_INVALID, "Invalid will topic");
       return;
     }
@@ -603,6 +690,17 @@ Broker::continueConnect(Connection *c,
   // An existing connection with the same client identifier is taken over
   bool sessionPresent = false;
   auto it             = m_sessions.find(pkt.clientId);
+
+  // A session is resumed only by the user that made it: another user would
+  // get its subscriptions and the messages queued for it. For another user
+  // the old session ends and a new one starts, as with clean start.
+  if (it != m_sessions.end() && !pkt.cleanStart && it->second->username != c->username) {
+    spdlog::info("MQTT broker: client {} (user '{}') can not resume the session of user '{}', a new session is started",
+                 pkt.clientId,
+                 c->username,
+                 it->second->username);
+    pkt.cleanStart = true;
+  }
   if (it != m_sessions.end()) {
     Session *old = it->second.get();
     if (old->conn) {
@@ -744,6 +842,13 @@ Broker::continueConnect(Connection *c,
 // PUBLISH
 //
 
+/*!
+  PUBLISH from a client: resolve the topic alias, check the topic, QoS,
+  retain, size and payload format, hand $CONTROL topics to the control
+  handler, check the ACL and VSCP rights, let extensions change or drop the
+  message, then store it if retained, route it and acknowledge it. A QoS 2
+  message is routed once; a resend before PUBREL is only acknowledged.
+*/
 void
 Broker::handlePublish(Connection *c, const RawPacket &raw)
 {
@@ -821,6 +926,12 @@ Broker::handlePublish(Connection *c, const RawPacket &raw)
   }
 
   std::string topic = c->session->mountPoint + pkt.topic;
+  // With the mount point the topic may be longer than a topic can be, and
+  // would be written with a wrong length to clients without the mount point
+  if (topic.size() > MAX_TOPIC_LENGTH) {
+    protocolClose(c, v == MQTT_V5 ? RC_TOPIC_NAME_INVALID : RC_MALFORMED_PACKET, "Topic too long with the mount point");
+    return;
+  }
   // $CONTROL: requests to the broker (dynamic security), not routed
   if (m_controlHandler && topic.compare(0, 9, "$CONTROL/") == 0 &&
       m_controlHandler(c->user, c->username, c->clientId, topic, pkt.payload)) {
@@ -886,6 +997,7 @@ Broker::handlePublish(Connection *c, const RawPacket &raw)
   ack(receivers ? RC_SUCCESS : RC_NO_MATCHING_SUBSCRIBERS);
 }
 
+/// Publish a message from the daemon itself (no ACL check)
 void
 Broker::publish(const Message &msg)
 {
@@ -896,6 +1008,8 @@ Broker::publish(const Message &msg)
   route(m);
 }
 
+/// Send a message to one client only (no retain). False if there is no
+/// such session.
 bool
 Broker::publishToClient(const std::string &clientId, const Message &msg)
 {
@@ -909,6 +1023,8 @@ Broker::publishToClient(const std::string &clientId, const Message &msg)
   return true;
 }
 
+/// Keep a retained message; an empty payload removes it. New topics are
+/// not kept when max-retained-messages is reached.
 void
 Broker::storeRetained(const MessagePtr &msg)
 {
@@ -928,6 +1044,13 @@ Broker::storeRetained(const MessagePtr &msg)
 // Routing
 //
 
+/*!
+  Deliver a message to every matching subscription. A client with several
+  matching subscriptions gets the message once, with the highest QoS and
+  all subscription identifiers. Each shared subscription group gets it
+  once, round robin over its connected members.
+  @return The number of receivers (clients and groups)
+*/
 size_t
 Broker::route(const MessagePtr &msg)
 {
@@ -1011,6 +1134,7 @@ Broker::route(const MessagePtr &msg)
   return aggs.size() + shared.size();
 }
 
+/// May the session's user read this message (ACL and VSCP rights)?
 bool
 Broker::readAllowed(Session *s, const std::string &topic, const std::string &payload)
 {
@@ -1024,6 +1148,7 @@ Broker::readAllowed(Session *s, const std::string &topic, const std::string &pay
   return true;
 }
 
+/// The topic as the client sees it: without its mount point
 std::string
 Broker::clientTopic(const Session *s, const std::string &topic) const
 {
@@ -1033,6 +1158,12 @@ Broker::clientTopic(const Session *s, const std::string &topic) const
   return topic.substr(s->mountPoint.size());
 }
 
+/*!
+  Deliver to one session: check the mount point, expiry and read rights,
+  let extensions change or drop the message, then send it, put it in flight
+  or queue it. With a full send buffer, QoS 0 messages to a connected
+  client are dropped; queues are limited by max-queued-messages and -bytes.
+*/
 void
 Broker::deliverTo(Session *s, const MessagePtr &original, uint8_t qos, bool retain, const std::vector<uint32_t> &subIds)
 {
@@ -1115,6 +1246,12 @@ Broker::deliverTo(Session *s, const MessagePtr &original, uint8_t qos, bool reta
   s->queuedBytes += msg->payload.size();
 }
 
+/*!
+  Encode and send a PUBLISH to a session's connection: properties for MQTT
+  5, the remaining message expiry, the client's maximum packet size (a
+  message too large for it is dropped) and topic aliases towards it.
+  @return false if nothing was sent
+*/
 bool
 Broker::sendPublish(Session *s,
                     const MessagePtr &msg,
@@ -1172,6 +1309,7 @@ Broker::sendPublish(Session *s,
   return true;
 }
 
+/// A packet identifier not in flight (0 if all are)
 uint16_t
 Broker::allocPacketId(Session *s)
 {
@@ -1187,6 +1325,8 @@ Broker::allocPacketId(Session *s)
   return 0;
 }
 
+/// Send queued messages while the client's receive maximum allows; expired
+/// messages are dropped
 void
 Broker::pumpQueue(Session *s)
 {
@@ -1229,6 +1369,10 @@ Broker::pumpQueue(Session *s)
 // Acknowledgements
 //
 
+/*!
+  PUBACK, PUBREC, PUBREL and PUBCOMP: the QoS 1 and 2 flows. A finished
+  flow frees its place, so the next queued message is sent.
+*/
 void
 Broker::handleAck(Connection *c, const RawPacket &raw)
 {
@@ -1293,6 +1437,11 @@ Broker::handleAck(Connection *c, const RawPacket &raw)
 // SUBSCRIBE / UNSUBSCRIBE
 //
 
+/*!
+  SUBSCRIBE: check each filter (validity, shared, wildcard, ACL and
+  extensions), add the allowed ones, answer with SUBACK, then send the
+  retained messages as each subscription's retain handling says.
+*/
 void
 Broker::handleSubscribe(Connection *c, const RawPacket &raw)
 {
@@ -1374,6 +1523,7 @@ Broker::handleSubscribe(Connection *c, const RawPacket &raw)
   }
 }
 
+/// Send the retained messages that match a new subscription (expired ones are removed)
 void
 Broker::sendRetained(Session *s, const Subscription &sub)
 {
@@ -1399,6 +1549,7 @@ Broker::sendRetained(Session *s, const Subscription &sub)
   }
 }
 
+/// UNSUBSCRIBE: remove each subscription the client may remove, and answer with UNSUBACK
 void
 Broker::handleUnsubscribe(Connection *c, const RawPacket &raw)
 {
@@ -1437,6 +1588,10 @@ Broker::handleUnsubscribe(Connection *c, const RawPacket &raw)
 // DISCONNECT
 //
 
+/*!
+  DISCONNECT: the will is dropped (unless an MQTT 5 client asks for it), and
+  an MQTT 5 client may change its session expiry, but not from 0.
+*/
 void
 Broker::handleDisconnect(Connection *c, const RawPacket &raw)
 {
@@ -1467,6 +1622,11 @@ Broker::handleDisconnect(Connection *c, const RawPacket &raw)
 // Session end, wills
 //
 
+/*!
+  Detach a connection from its session. The extensions are told, the will
+  is published or scheduled if publishWillNow, and a session without
+  expiry is removed.
+*/
 void
 Broker::endConnection(Connection *c, bool publishWillNow)
 {
@@ -1507,6 +1667,12 @@ Broker::endConnection(Connection *c, bool publishWillNow)
   }
 }
 
+/*!
+  Build the will message of a connection (the will is used up).
+  @param w Receives the message
+  @param delay Receives the will delay in seconds
+  @return false if there is no will or the user may not publish it
+*/
 bool
 Broker::buildWill(Session *s, Connection *c, Message &w, uint32_t &delay)
 {
@@ -1534,6 +1700,7 @@ Broker::buildWill(Session *s, Connection *c, Message &w, uint32_t &delay)
           AuthManager::vscpPublishAllowed(s->user.get(), authOf(s).anonymousRights(), w.payload));
 }
 
+/// Publish a connection's will now
 void
 Broker::publishWill(Session *s, Connection *c)
 {
@@ -1544,6 +1711,8 @@ Broker::publishWill(Session *s, Connection *c)
   }
 }
 
+/// Publish a will after its delay, or when the session ends if that is
+/// sooner
 void
 Broker::scheduleOrPublishWill(Session *s, const Message &will, uint32_t delay)
 {
@@ -1556,6 +1725,7 @@ Broker::scheduleOrPublishWill(Session *s, const Message &will, uint32_t delay)
   s->willAt      = nowWall() + effective;
 }
 
+/// Remove a session and its subscriptions
 void
 Broker::removeSession(const std::string &clientId)
 {
@@ -1573,6 +1743,7 @@ Broker::removeSession(const std::string &clientId)
   m_sessions.erase(it);
 }
 
+/// The broker stops: tell MQTT 5 clients and close all connections (no wills)
 void
 Broker::shutdown(void)
 {
@@ -1593,6 +1764,12 @@ Broker::shutdown(void)
 // AUTH: SCRAM-SHA-512 at connect and re-authentication
 //
 
+/*!
+  AUTH (MQTT 5): the steps of an extension's method, the second SCRAM
+  message during CONNECT, and re-authentication of a connected client. A
+  re-authentication must be by the same user, and gives the client the
+  user's rights as they are now.
+*/
 void
 Broker::handleAuth(Connection *c, const RawPacket &raw)
 {
@@ -1731,6 +1908,11 @@ Broker::handleAuth(Connection *c, const RawPacket &raw)
   protocolClose(c, RC_PROTOCOL_ERROR, "Unexpected AUTH");
 }
 
+/*!
+  One step of an extension's authentication method, at CONNECT (start) or
+  later. The extension answers continue, success (connect or
+  re-authenticated) or failure.
+*/
 void
 Broker::extendedAuthStep(Connection *c, bool start, const std::string &method, const std::string &dataIn)
 {
@@ -1799,6 +1981,12 @@ Broker::extendedAuthStep(Connection *c, bool start, const std::string &method, c
 // User changes
 //
 
+/*!
+  The users changed (a reload): clients whose user was removed, may no
+  longer connect from their address, or who are anonymous when that is no
+  longer allowed are disconnected; the others get their user's new rights.
+  Users of extensions are left to the extensions.
+*/
 void
 Broker::refreshUsers(void)
 {
@@ -1855,6 +2043,7 @@ Broker::refreshUsers(void)
   }
 }
 
+/// Disconnect all clients of a user; returns how many
 size_t
 Broker::disconnectUser(const std::string &username, uint8_t reason)
 {
@@ -1868,6 +2057,7 @@ Broker::disconnectUser(const std::string &username, uint8_t reason)
   return n;
 }
 
+/// Disconnect a client (all clients if clientId is empty); returns how many
 size_t
 Broker::disconnectClient(const std::string &clientId, uint8_t reason)
 {
@@ -1885,6 +2075,7 @@ Broker::disconnectClient(const std::string &clientId, uint8_t reason)
 // Posting from other threads
 //
 
+/// Run fn in the network thread (callable from any thread)
 void
 Broker::post(std::function<void()> fn)
 {
@@ -1897,6 +2088,7 @@ Broker::post(std::function<void()> fn)
   }
 }
 
+/// Run the posted work (network thread)
 void
 Broker::processPosted(void)
 {
@@ -1914,6 +2106,11 @@ Broker::processPosted(void)
 // tick
 //
 
+/*!
+  Timers, called by the network loop: connect timeout, keep alive (1.5
+  times the interval), delayed wills, session and retained message expiry,
+  and the $SYS update.
+*/
 void
 Broker::tick(void)
 {
@@ -1989,6 +2186,7 @@ Broker::tick(void)
 // $SYS
 //
 
+/// Publish a retained $SYS value when it has changed
 void
 Broker::sysPublish(const std::string &topic, const std::string &value)
 {
@@ -2004,6 +2202,7 @@ Broker::sysPublish(const std::string &topic, const std::string &value)
   publish(m);
 }
 
+/// Publish the $SYS statistics (as Mosquitto's)
 void
 Broker::updateSys(void)
 {
@@ -2086,6 +2285,11 @@ Broker::updateSys(void)
 // Persistence
 //
 
+/*!
+  Save retained messages and persistent sessions (subscriptions, messages
+  in flight and queued, delayed wills) as JSON. Written to a temporary file
+  and renamed, so a crash never leaves half a file.
+*/
 bool
 Broker::saveState(const std::string &path, std::string &error)
 {
@@ -2188,6 +2392,11 @@ Broker::saveState(const std::string &path, std::string &error)
   return true;
 }
 
+/*!
+  Restore what saveState() wrote. Expired sessions and messages are
+  skipped and users are looked up as configured now. A missing file is not
+  an error.
+*/
 bool
 Broker::loadState(const std::string &path, std::string &error)
 {

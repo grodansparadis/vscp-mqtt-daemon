@@ -26,6 +26,9 @@
 // SOFTWARE.
 //
 
+// The drivers: CDeviceItem is one configured level I (CANAL) or level II
+// driver with its own thread and MQTT client; CDeviceList holds them all.
+//
 #define _POSIX
 
 #ifdef WIN32
@@ -77,6 +80,7 @@ using namespace kainjow::mustache;
 // CDeviceItem -- Constructor
 //
 
+/// A disabled driver with no library; addItem() fills it in
 CDeviceItem::CDeviceItem()
 {
   m_bQuit   = false;
@@ -140,6 +144,7 @@ CDeviceItem::CDeviceItem()
 ///////////////////////////////////////////////////////////////////////////////
 // ~CDeviceItem -- Destructor
 
+/// Frees the mutexes and the semaphore (the thread must be stopped)
 CDeviceItem::~CDeviceItem(void)
 {
   sem_destroy(&m_seminputQueue);
@@ -154,6 +159,7 @@ CDeviceItem::~CDeviceItem(void)
 // bEnable,bActive,name,path,param,level,flags,guid,translation
 //
 
+/// The driver as one comma separated line
 std::string
 CDeviceItem::getAsString(void)
 {
@@ -164,7 +170,7 @@ CDeviceItem::getAsString(void)
   str += m_strName + ",";
   str += m_strPath + ",";
   str += m_strParameter + ",";
-  str += vscp_str_format("%d,%ul,", (int) m_driverLevel, m_DeviceFlags);
+  str += vscp_str_format("%d,%u,", (int) m_driverLevel, (unsigned) m_DeviceFlags);
   str += m_guid.getAsString() + ",";
   str += vscp_str_format("%04X", m_translation);
 
@@ -175,38 +181,30 @@ CDeviceItem::getAsString(void)
 // getAsJSON
 //
 
-const char *JSON_DRV_TEMPLATE = "{    \
-            \"enable\"      : %s,     \
-            \"active\"      : %s,     \
-            \"name\"        : \"%s\", \
-            \"path\"        : \"%s\", \
-            \"param\"       : \"%s\", \
-            \"level\"       : %d,     \
-            \"flags\"       : %lu,    \
-            \"guid\"        : \"%s\", \
-            \"translation\" : %lu     \
-        }";
-
+/// The driver as a JSON object (published on the drivers topic)
 std::string
 CDeviceItem::getAsJSON(void)
 {
-  std::string str;
-  str = vscp_str_format(JSON_DRV_TEMPLATE,
-                        m_bEnable ? "true" : "false",
-                        m_bActive ? "true" : "false",
-                        m_strName.c_str(),
-                        m_strPath.c_str(),
-                        m_strParameter.c_str(),
-                        (int) m_driverLevel,
-                        m_DeviceFlags,
-                        m_guid.getAsString().c_str(),
-                        m_translation);
-  return str;
+  // Built with the JSON library: a name, path or parameter with a quote or
+  // a backslash (a Windows path) made the hand written text invalid JSON
+  json j;
+  j["enable"]      = (bool) m_bEnable;
+  j["active"]      = (bool) m_bActive;
+  j["name"]        = m_strName;
+  j["path"]        = m_strPath;
+  j["param"]       = m_strParameter;
+  j["level"]       = (int) m_driverLevel;
+  j["flags"]       = m_DeviceFlags;
+  j["guid"]        = m_guid.getAsString();
+  j["translation"] = m_translation;
+  return j.dump();
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // startDriver
 //
+/// Start the driver's thread, which loads the library and moves the
+/// events. A disabled driver is not started.
 bool
 CDeviceItem::startDriver(CControlObject *pCtrlObject)
 {
@@ -236,6 +234,7 @@ CDeviceItem::startDriver(CControlObject *pCtrlObject)
 // stopDriver
 //
 
+/// Ask the driver's thread to stop and wait for it
 bool
 CDeviceItem::stopDriver()
 {
@@ -266,6 +265,7 @@ CDeviceItem::stopDriver()
 // pauseDriver
 //
 
+/// Pause the driver (it stays loaded)
 bool
 CDeviceItem::pauseDriver(void)
 {
@@ -277,6 +277,7 @@ CDeviceItem::pauseDriver(void)
 // resumeDriver
 //
 
+/// Resume a paused driver
 bool
 CDeviceItem::resumeDriver(void)
 {
@@ -288,6 +289,9 @@ CDeviceItem::resumeDriver(void)
 // sendEvent
 //
 
+/// An event from the driver: give it to node discovery and publish it with
+/// the driver's MQTT client. A failed publish is not reported here (the
+/// client logs it).
 bool
 CDeviceItem::sendEvent(vscpEvent *pev)
 {
@@ -321,6 +325,7 @@ CDeviceItem::sendEvent(vscpEvent *pev)
 // CDeviceList - Constructor
 //
 
+/// An empty list
 CDeviceList::CDeviceList(void)
 {
   ;
@@ -329,6 +334,7 @@ CDeviceList::CDeviceList(void)
 ///////////////////////////////////////////////////////////////////////////////
 // ~CDeviceList Destructor
 
+/// Deletes the drivers (their threads must be stopped)
 CDeviceList::~CDeviceList(void)
 {
   std::deque<CDeviceItem *>::iterator iter;
@@ -347,6 +353,18 @@ CDeviceList::~CDeviceList(void)
 // An one device to the list
 //
 
+/*!
+  Add a driver. It is enabled and gets its GUID, translation and flags.
+  @param pCtrlObj The control object
+  @param strName The driver's name (unique)
+  @param strParameter The configuration string (level I) or file (level II)
+  @param strPath The driver library
+  @param flags Driver flags
+  @param guid The interface GUID
+  @param level VSCP_DRIVER_LEVEL1 or VSCP_DRIVER_LEVEL2
+  @param translation Event translation flags
+  @return false if there is no file at strPath (the driver is not added)
+*/
 bool
 CDeviceList::addItem(CControlObject *pCtrlObj,
                      const std::string &strName,
@@ -401,6 +419,7 @@ CDeviceList::addItem(CControlObject *pCtrlObj,
 // removeItem
 //
 
+/// Not implemented (drivers are not removed while the daemon runs)
 bool
 CDeviceList::removeItem(uint16_t id)
 {
@@ -411,6 +430,7 @@ CDeviceList::removeItem(uint16_t id)
 // getDeviceItemFromGUID
 //
 
+/// The driver with this GUID, or null
 CDeviceItem *
 CDeviceList::getDeviceItemFromGUID(cguid &guid)
 {
@@ -432,6 +452,7 @@ CDeviceList::getDeviceItemFromGUID(cguid &guid)
 // getDeviceItemFromName
 //
 
+/// The driver with this name, or null
 CDeviceItem *
 CDeviceList::getDeviceItemFromName(const std::string &name)
 {
@@ -453,6 +474,7 @@ CDeviceList::getDeviceItemFromName(const std::string &name)
 // getAllAsString
 //
 
+/// All drivers, one line each (see CDeviceItem::getAsString)
 std::string
 CDeviceList::getAllAsString(void)
 {
@@ -473,81 +495,49 @@ CDeviceList::getAllAsString(void)
 // getAllAsJSON
 //
 
-const char *driver_template = "{\
-    \"drivers\" : [%s]\
-}";
-
+/// All drivers as {"drivers": [...]}
 std::string
 CDeviceList::getAllAsJSON(void)
 {
-  std::string str;
+  json j;
+  j["drivers"] = json::array();
 
   std::deque<CDeviceItem *>::iterator iter;
   for (iter = m_devItemList.begin(); iter != m_devItemList.end(); ++iter) {
     CDeviceItem *pItem = *iter;
     if (NULL != pItem) {
-      if (str.length())
-        str += ",";
-      str += pItem->getAsJSON();
+      j["drivers"].push_back(json::parse(pItem->getAsJSON()));
     }
   }
 
-  str = vscp_str_format(driver_template, str.c_str());
-
-  return str;
+  return j.dump();
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // getCountDrivers
 //
 
+/// The number of enabled drivers of a level (0: all levels); with
+/// bOnlyActive only those that are not paused
 uint16_t
 CDeviceList::getCountDrivers(uint8_t type, bool bOnlyActive)
 {
+  // type 0 counts all levels, otherwise only drivers of that level. Before,
+  // a level I or level II count included every driver, and bOnlyActive was
+  // not used.
   uint16_t count = 0;
 
   std::deque<CDeviceItem *>::iterator iter;
   for (iter = m_devItemList.begin(); iter != m_devItemList.end(); ++iter) {
     CDeviceItem *pItem = *iter;
-    if (NULL != pItem) {
-      if (bOnlyActive) {
-        if (pItem->m_bEnable) {
-          switch (type) {
-            case 0:
-              count++;
-              break;
-
-            case VSCP_DRIVER_LEVEL1:
-              if (pItem->m_driverLevel)
-                count++;
-              break;
-
-            case VSCP_DRIVER_LEVEL2:
-              if (pItem->m_driverLevel)
-                count++;
-              break;
-          }
-        }
-      }
-      else {
-        if (pItem->m_bEnable) {
-          switch (type) {
-            case 0:
-              count++;
-              break;
-
-            case VSCP_DRIVER_LEVEL1:
-              if (pItem->m_driverLevel)
-                count++;
-              break;
-
-            case VSCP_DRIVER_LEVEL2:
-              if (pItem->m_driverLevel)
-                count++;
-              break;
-          }
-        }
-      }
+    if (NULL == pItem || !pItem->m_bEnable) {
+      continue;
+    }
+    if (bOnlyActive && !pItem->m_bActive) {
+      continue;
+    }
+    if (0 == type || type == pItem->m_driverLevel) {
+      count++;
     }
   }
 

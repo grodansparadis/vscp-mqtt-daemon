@@ -241,9 +241,23 @@ TEST(Scram, ClientServerExchange)
   ASSERT_TRUE(bad.clientFinal(first, final));
   EXPECT_FALSE(s2.finish(final, serverFinal, error));
 
-  // Unknown user, channel binding, a replayed final message
+  // An unknown user gets a challenge like a real user's (so user names can
+  // not be probed), with the same salt every time, and is refused at the end
+  ScramClient nobody("nobody", "pencil");
+  ScramServer s4;
+  std::string first2;
+  ASSERT_TRUE(s4.start(nobody.clientFirst(), lookup, first, error)) << error;
+  ASSERT_TRUE(nobody.clientFinal(first, final));
+  EXPECT_FALSE(s4.finish(final, serverFinal, error));
+  ScramServer s5;
+  ASSERT_TRUE(s5.start("n,,n=nobody,r=abc", lookup, first2, error));
+  EXPECT_EQ(first.substr(first.find(",s=")), first2.substr(first2.find(",s=")));
+  ScramServer s6;
+  ASSERT_TRUE(s6.start("n,,n=somebody,r=abc", lookup, first2, error));
+  EXPECT_NE(first.substr(first.find(",s=")), first2.substr(first2.find(",s=")));
+
+  // Channel binding, a replayed final message
   ScramServer s3;
-  EXPECT_FALSE(s3.start("n,,n=nobody,r=abc", lookup, first, error));
   EXPECT_FALSE(s3.start("p=tls-unique,,n=user=2Cname=3Dx,r=abc", lookup, first, error));
   EXPECT_FALSE(s3.finish(final, serverFinal, error));
 }
@@ -282,10 +296,13 @@ TEST_F(ExtBrokerTest, ScramConnect)
   EXPECT_EQ(r.connack, RC_NOT_AUTHORIZED);
   EXPECT_TRUE(bad.closed());
 
+  // An unknown user is challenged like a known one (user names can not be
+  // probed) and refused at the end, as for a wrong password
   Client unknown(*broker, &listener, MQTT_V5);
   r = scramConnect(unknown, "c3", "nobody", "pw");
-  EXPECT_EQ(r.firstReply, CONNACK);
+  EXPECT_EQ(r.firstReply, AUTH);
   EXPECT_EQ(r.connack, RC_NOT_AUTHORIZED);
+  EXPECT_FALSE(r.serverVerified);
 
   // Another method
   Client other(*broker, &listener, MQTT_V5);
@@ -479,6 +496,90 @@ dsOne(DynamicSecurity &ds, const json &command)
 
 } // namespace
 
+// Values of the wrong type in a command (here strings for numbers and
+// booleans) threw json::type_error out of the broker thread and ended the
+// daemon. They now give an error response for that command only.
+TEST(DynSec, WrongValueTypes)
+{
+  DynamicSecurity ds;
+  std::string error;
+  ASSERT_TRUE(ds.fromJson(json::object(), error));
+  EXPECT_TRUE(dsOne(ds, { { "command", "listClients" }, { "verbose", "yes" } }).contains("error"));
+  EXPECT_TRUE(dsOne(ds, { { "command", "listGroups" }, { "count", "ten" } }).contains("error"));
+  EXPECT_TRUE(dsOne(ds, { { "command", "listRoles" }, { "offset", json::array() } }).contains("error"));
+  EXPECT_TRUE(dsOne(ds, { { "command", "createRole" }, { "rolename", "r" }, { "acls", "none" } }).contains("error"));
+  // The other commands of the same request still run
+  json r = json::parse(dsCmd(ds,
+                             json::array({ { { "command", "listClients" }, { "verbose", 1 } },
+                                           { { "command", "createClient" }, { "username", "bob" } } })));
+  EXPECT_TRUE(r["responses"][0].contains("error"));
+  EXPECT_FALSE(r["responses"][1].contains("error"));
+}
+// %c and %u in an ACL are filled in with values the client chooses. A '+',
+// '#' or '/' in them must not widen the ACL (CVE-2017-7650 in Mosquitto):
+// the allow rule does not match, and a deny rule denies.
+TEST(DynSec, PatternValuesWithWildcards)
+{
+  DynamicSecurity ds;
+  std::string error;
+  ASSERT_TRUE(ds.fromJson(json::object(), error));
+  ASSERT_FALSE(dsOne(ds,
+                     { { "command", "createRole" },
+                       { "rolename", "dev" },
+                       { "acls",
+                         json::array({ { { "acltype", "publishClientSend" }, { "topic", "devices/%c/#" }, { "allow", true } },
+                                       { { "acltype", "publishClientSend" }, { "topic", "home/%u/#" }, { "allow", true } },
+                                       { { "acltype", "publishClientSend" },
+                                         { "topic", "open/%c/locked" },
+                                         { "priority", 5 },
+                                         { "allow", false } },
+                                       { { "acltype", "publishClientSend" }, { "topic", "open/#" }, { "allow", true } } }) } })
+                 .contains("error"));
+  ASSERT_FALSE(dsOne(ds,
+                     { { "command", "createClient" },
+                       { "username", "eve" },
+                       { "password", "e" },
+                       { "roles", json::array({ { { "rolename", "dev" } } }) } })
+                 .contains("error"));
+  BrokerUserPtr eve = makeExtensionUser("eve", RIGHTS_USER, "dynamic-security");
+
+  // Its own subtree works
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "eve-1", "devices/eve-1/t", ACL_WRITE), EXT_ALLOW);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "eve-1", "home/eve/t", ACL_WRITE), EXT_ALLOW);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "eve-1", "devices/other/t", ACL_WRITE), EXT_DENY);
+
+  // Client identifiers that would become wildcards or reach another subtree
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "+", "devices/other/t", ACL_WRITE), EXT_DENY);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "#", "devices/other/t", ACL_WRITE), EXT_DENY);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "victim/x", "devices/victim/x/t", ACL_WRITE), EXT_DENY);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "", "devices//t", ACL_WRITE), EXT_DENY);
+
+  // A deny rule with %c is not escaped by such an identifier
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "c1", "open/c1/locked", ACL_WRITE), EXT_DENY);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "c1", "open/c1/free", ACL_WRITE), EXT_ALLOW);
+  EXPECT_EQ(ds.aclCheck(eve.get(), "eve", "+", "open/x/locked", ACL_WRITE), EXT_DENY);
+}
+// Durations in the configuration ("30", "2h", "1d", ...). A number too long
+// for std::stoull threw out of the configuration load.
+TEST(Service, Durations)
+{
+  uint32_t s = 0;
+  EXPECT_TRUE(parseDuration(json(30), s));
+  EXPECT_EQ(s, 30u);
+  EXPECT_TRUE(parseDuration(json("2h"), s));
+  EXPECT_EQ(s, 7200u);
+  EXPECT_TRUE(parseDuration(json("1w"), s));
+  EXPECT_EQ(s, 7u * 86400u);
+  EXPECT_TRUE(parseDuration(json(""), s));
+  EXPECT_EQ(s, 0u);
+  EXPECT_FALSE(parseDuration(json("h"), s));
+  EXPECT_FALSE(parseDuration(json("5x"), s));
+  EXPECT_FALSE(parseDuration(json(-1), s));
+  EXPECT_TRUE(parseDuration(json("99999999999999999999999999y"), s));
+  EXPECT_EQ(s, 0xFFFFFFFEu);
+  EXPECT_TRUE(parseDuration(json("4294967296"), s));
+  EXPECT_EQ(s, 0xFFFFFFFEu);
+}
 TEST(DynSec, CommandsAndAccess)
 {
   DynamicSecurity ds;
@@ -935,6 +1036,77 @@ TEST_F(ServiceNetTest, BridgeSecondAddress)
   svc.stop();
 }
 
+// With prefixes "l/" and "r/" and the pattern "#", the bare topics "l" and
+// "r" match too ('#' includes the parent level). Mapping them cut the
+// prefix off a shorter topic, which threw std::out_of_range and ended the
+// daemon. They now map to the other prefix's parent level.
+TEST_F(ServiceNetTest, BridgePrefixParentLevel)
+{
+  uint16_t live = freePort();
+  RemoteBroker remote;
+  std::string error;
+  ASSERT_TRUE(remote.start(live, error)) << error;
+
+  json cfg = { { "enable", true },
+               { "listeners", json::array({ { { "type", "mqtt" }, { "address", "127.0.0.1" }, { "port", 0 } } }) },
+               { "bridges",
+                 json::array({ { { "name", "pfx" },
+                                 { "address", "127.0.0.1" },
+                                 { "port", live },
+                                 { "notifications", false },
+                                 { "topics",
+                                   json::array({ { { "pattern", "#" },
+                                                   { "direction", "both" },
+                                                   { "local-prefix", "l/" },
+                                                   { "remote-prefix", "r/" } } }) } } }) } };
+  BrokerService svc;
+  ASSERT_TRUE(svc.configure(cfg, json(), error)) << error;
+  ASSERT_TRUE(svc.start(error)) << error;
+  Bridge *br = svc.bridges()[0].get();
+  ASSERT_TRUE(waitFor([&]() { return br->isConnected(); }, 10000));
+
+  // Out: "l" goes to the remote as "r", "l/a" as "r/a"
+  inject(svc, "l");
+  inject(svc, "l/a");
+  ASSERT_TRUE(waitFor([&]() { return remote.count() >= 2; }, 8000));
+  {
+    std::lock_guard<std::mutex> lock(remote.mutex);
+    EXPECT_EQ(remote.topics, (std::vector<std::string>{ "r", "r/a" }));
+  }
+
+  // In: "r" published on the remote comes in as "l"
+  std::vector<std::string> local;
+  std::mutex localMutex;
+  Broker *lb = svc.broker();
+  // Set the hook in the broker's thread, where it is called
+  lb->post([&, lb]() {
+    lb->setRouteHook([&](const MessagePtr &m) {
+      if (m->originBridge == "pfx") {
+        std::lock_guard<std::mutex> lock(localMutex);
+        local.push_back(m->topic);
+      }
+    });
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  Broker *rb = remote.broker.get();
+  rb->post([rb]() {
+    Message m;
+    m.topic   = "r";
+    m.payload = "x";
+    rb->publish(m);
+  });
+  EXPECT_TRUE(waitFor(
+    [&]() {
+      std::lock_guard<std::mutex> lock(localMutex);
+      return !local.empty();
+    },
+    8000));
+  {
+    std::lock_guard<std::mutex> lock(localMutex);
+    EXPECT_EQ(local, (std::vector<std::string>{ "l" }));
+  }
+  svc.stop();
+}
 TEST_F(ServiceNetTest, BridgeLazyStart)
 {
   uint16_t live = freePort();

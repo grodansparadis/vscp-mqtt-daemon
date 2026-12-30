@@ -31,6 +31,15 @@
 // Mosquitto's plugins (mosquitto_broker.h and mosquitto_plugin.h of
 // Mosquitto 2.0, EPL-2.0 OR BSD-3-Clause). No Mosquitto code is used: the
 // broker implements the functions itself.
+//
+// A Mosquitto 2.0 plugin (interface version 5) registers callbacks for
+// events from mosquitto_plugin_init() with mosquitto_callback_register().
+// MosquittoPlugin keeps those callbacks and calls them from the broker's
+// extension hooks, translating between the broker's objects and the event
+// structures the plugin expects. The mosquitto_* functions plugins call are
+// defined at the end of this file and exported from the daemon. Not
+// available on Windows, where plugins can not resolve symbols in the
+// executable.
 
 #ifndef WIN32
 
@@ -202,7 +211,10 @@ typedef int (*plugin_version_t)(int, const int *);
 typedef int (*plugin_init_t)(mosquitto_plugin_id_t *, void **, struct mosquitto_opt *, int);
 typedef int (*plugin_cleanup_t)(void *, struct mosquitto_opt *, int);
 
-// What "struct mosquitto *" points to while a callback runs
+// What "struct mosquitto *" points to while a callback runs. Plugins treat
+// it as opaque and read it only through the mosquitto_client_* functions
+// below, so a snapshot of the client's data is enough. It lives on the
+// stack of the hook that calls the plugin.
 struct MosqClient {
   std::string clientId;
   std::string username;
@@ -216,6 +228,7 @@ struct MosqClient {
 
 const std::string g_noString;
 
+/// Snapshot of a broker client for a plugin callback
 MosqClient
 fromExt(const vscpbroker::ExtClient &c)
 {
@@ -231,18 +244,25 @@ fromExt(const vscpbroker::ExtClient &c)
   return m;
 }
 
+/// The opaque client pointer a plugin gets
 struct mosquitto *
 asMosq(MosqClient &c)
 {
   return reinterpret_cast<struct mosquitto *>(&c);
 }
 
+/// Back from the opaque pointer to the snapshot
 const MosqClient *
 fromMosq(const struct mosquitto *c)
 {
   return reinterpret_cast<const MosqClient *>(c);
 }
 
+/*!
+  Copy a string to malloc'd memory, as the plugin may free or replace it
+  with mosquitto_free(). With emptyIsNull an empty string gives NULL, as
+  Mosquitto passes an absent user name.
+*/
 char *
 dupOrNull(const std::string &s, bool emptyIsNull)
 {
@@ -263,6 +283,7 @@ namespace vscpbroker {
 
 MosquittoPlugin::MosquittoPlugin() {}
 
+/// Calls mosquitto_plugin_cleanup (only after a successful init) and unloads the library
 MosquittoPlugin::~MosquittoPlugin()
 {
   if (m_handle) {
@@ -276,12 +297,22 @@ MosquittoPlugin::~MosquittoPlugin()
   }
 }
 
+/// Look up an exported function of the plugin
 void *
 MosquittoPlugin::symbol(const char *name)
 {
   return dlsym(m_handle, name);
 }
 
+/*!
+  Load a Mosquitto plugin and initialize it. Only interface version 5 is
+  supported; a plugin for the old auth plugin interface (version 4 and
+  older) is reported as such. The options are passed as Mosquitto passes
+  "plugin_opt_*" settings; the strings are kept for the plugin's lifetime,
+  as plugins may keep pointers to them. The plugin identifier the plugin
+  gets is this object.
+  @return true if the plugin was loaded and initialized
+*/
 bool
 MosquittoPlugin::load(const std::string &path,
                       const std::map<std::string, std::string> &options,
@@ -333,6 +364,13 @@ MosquittoPlugin::load(const std::string &path,
   return true;
 }
 
+/*!
+  mosquitto_callback_register: add a callback for an event. A control
+  callback needs a "$CONTROL/..." topic, which must not be taken by
+  another callback; extended authentication callbacks may name the method
+  they handle.
+  @return A MOSQ_ERR_xxx code
+*/
 int
 MosquittoPlugin::registerCallback(int event, void *cb, const void *eventData, void *userdata)
 {
@@ -361,6 +399,7 @@ MosquittoPlugin::registerCallback(int event, void *cb, const void *eventData, vo
   return MOSQ_ERR_SUCCESS;
 }
 
+/// mosquitto_callback_unregister: remove a callback
 int
 MosquittoPlugin::unregisterCallback(int event, void *cb, const void * /*eventData*/)
 {
@@ -373,12 +412,14 @@ MosquittoPlugin::unregisterCallback(int event, void *cb, const void * /*eventDat
   return MOSQ_ERR_NOT_FOUND;
 }
 
+/// Call one registered callback
 int
 MosquittoPlugin::call(const Callback &cb, int event, void *data)
 {
   return ((generic_callback_t) cb.cb)(event, data, cb.userdata);
 }
 
+/// The broker hooks needed for the callbacks the plugin registered
 unsigned
 MosquittoPlugin::hooks(void) const
 {
@@ -409,6 +450,10 @@ MosquittoPlugin::hooks(void) const
   return h;
 }
 
+/*!
+  MOSQ_EVT_BASIC_AUTH: the first callback that does not defer decides. The
+  user name and password are passed as malloc'd copies, as in Mosquitto.
+*/
 ExtDecision
 MosquittoPlugin::authenticate(const std::string &clientId,
                               const std::string &username,
@@ -446,6 +491,9 @@ MosquittoPlugin::authenticate(const std::string &clientId,
   return EXT_DEFER;
 }
 
+/*!
+  MOSQ_EVT_ACL_CHECK: the first callback that does not defer decides.
+*/
 ExtDecision
 MosquittoPlugin::aclCheck(const BrokerUser *user,
                           const std::string &username,
@@ -481,6 +529,11 @@ MosquittoPlugin::aclCheck(const BrokerUser *user,
   return EXT_DEFER;
 }
 
+/*!
+  MOSQ_EVT_EXT_AUTH_START / _CONTINUE: MQTT 5 enhanced authentication for
+  the methods the plugin handles. Data the plugin returns (data_out,
+  malloc'd by the plugin) is the next AUTH packet's data.
+*/
 ExtAuthResult
 MosquittoPlugin::extendedAuth(bool start,
                               const ExtClient &client,
@@ -524,6 +577,11 @@ MosquittoPlugin::extendedAuth(bool start,
   return EXT_AUTH_NOT_SUPPORTED;
 }
 
+/*!
+  MOSQ_EVT_PSK_KEY: the pre-shared key for a TLS-PSK identity. The plugin
+  writes the key as hex text; it is returned as raw bytes.
+  @return true if a callback gave a valid key
+*/
 bool
 MosquittoPlugin::pskKey(const std::string &hint, const std::string &identity, std::string &key)
 {
@@ -562,6 +620,12 @@ MosquittoPlugin::pskKey(const std::string &hint, const std::string &identity, st
   return false;
 }
 
+/*!
+  MOSQ_EVT_MESSAGE: every message callback is called in turn until one
+  refuses the message. A callback may replace the topic and payload with
+  memory it allocated, and change QoS and retain; the changes are copied
+  back to the message and all buffers are freed here, as Mosquitto does.
+*/
 ExtDecision
 MosquittoPlugin::messageIn(const ExtClient &client, ExtMessage &msg)
 {
@@ -626,6 +690,7 @@ MosquittoPlugin::messageIn(const ExtClient &client, ExtMessage &msg)
   return rc == MOSQ_ERR_SUCCESS ? EXT_DEFER : EXT_DENY;
 }
 
+/// MOSQ_EVT_DISCONNECT: a client went away (normally or lost)
 void
 MosquittoPlugin::disconnected(const ExtClient &client, int reason)
 {
@@ -642,6 +707,7 @@ MosquittoPlugin::disconnected(const ExtClient &client, int reason)
   }
 }
 
+/// MOSQ_EVT_TICK, called about once a second
 void
 MosquittoPlugin::tick(int64_t nowMs)
 {
@@ -659,6 +725,7 @@ MosquittoPlugin::tick(int64_t nowMs)
   }
 }
 
+/// MOSQ_EVT_RELOAD (SIGHUP), with the plugin's options
 void
 MosquittoPlugin::reload(void)
 {
@@ -674,6 +741,7 @@ MosquittoPlugin::reload(void)
   }
 }
 
+/// The $CONTROL topics the plugin handles (for mosquitto_ctrl)
 std::vector<std::string>
 MosquittoPlugin::controlTopics(void) const
 {
@@ -686,6 +754,10 @@ MosquittoPlugin::controlTopics(void) const
   return topics;
 }
 
+/*!
+  MOSQ_EVT_CONTROL: a message to one of the plugin's $CONTROL topics. The
+  broker checks beforehand that the client may use it.
+*/
 void
 MosquittoPlugin::control(const ExtClient &client, const std::string &topic, const std::string &payload)
 {
@@ -714,6 +786,7 @@ MosquittoPlugin::control(const ExtClient &client, const std::string &topic, cons
 
 #define MOSQ_API extern "C" __attribute__((visibility("default")))
 
+/// Register an event callback; identifier is the MosquittoPlugin
 MOSQ_API int
 mosquitto_callback_register(mosquitto_plugin_id_t *identifier,
                             int event,
@@ -730,6 +803,7 @@ mosquitto_callback_register(mosquitto_plugin_id_t *identifier,
                                                                                        userdata);
 }
 
+/// Remove an event callback
 MOSQ_API int
 mosquitto_callback_unregister(mosquitto_plugin_id_t *identifier,
                               int event,
@@ -744,6 +818,7 @@ mosquitto_callback_unregister(mosquitto_plugin_id_t *identifier,
                                                                                          event_data);
 }
 
+// Memory functions: plain C allocation, so memory can pass between plugin and broker
 MOSQ_API void *
 mosquitto_calloc(size_t nmemb, size_t size)
 {
@@ -774,6 +849,7 @@ mosquitto_strdup(const char *s)
   return s ? strdup(s) : nullptr;
 }
 
+/// Log a printf style message (at most 1023 characters) at a MOSQ_LOG_xxx level
 MOSQ_API void
 mosquitto_log_printf(int level, const char *fmt, ...)
 {
@@ -799,6 +875,8 @@ mosquitto_log_printf(int level, const char *fmt, ...)
   }
 }
 
+// Client information for the "struct mosquitto *" of a callback. All
+// accept a null client.
 MOSQ_API const char *
 mosquitto_client_address(const struct mosquitto *client)
 {
@@ -856,18 +934,21 @@ mosquitto_client_username(const struct mosquitto *client)
   return fromMosq(client)->username.c_str();
 }
 
+/// Changing the user name from a Mosquitto plugin is not supported
 MOSQ_API int
 mosquitto_set_username(struct mosquitto * /*client*/, const char * /*username*/)
 {
   return MOSQ_ERR_NOT_SUPPORTED;
 }
 
+/// Disconnect a client (with_will is ignored: the will is sent as for a lost connection)
 MOSQ_API int
 mosquitto_kick_client_by_clientid(const char *clientid, bool /*with_will*/)
 {
   return vscpbroker::PluginHost::kickClient(clientid ? clientid : "") ? MOSQ_ERR_SUCCESS : MOSQ_ERR_INVAL;
 }
 
+/// Disconnect every client of a user
 MOSQ_API int
 mosquitto_kick_client_by_username(const char *username, bool /*with_will*/)
 {
@@ -876,6 +957,12 @@ mosquitto_kick_client_by_username(const char *username, bool /*with_will*/)
 
 namespace {
 
+/*!
+  Common part of mosquitto_broker_publish and _copy: publish to everyone,
+  or with a client identifier to that client only (never retained). MQTT 5
+  properties are not used and are freed, as the broker takes ownership of
+  them on success.
+*/
 int
 brokerPublish(const char *clientid,
               const char *topic,
@@ -906,6 +993,7 @@ brokerPublish(const char *clientid,
 
 } // namespace
 
+/// Publish, taking ownership of the payload (freed on success)
 MOSQ_API int
 mosquitto_broker_publish(const char *clientid,
                          const char *topic,
@@ -922,6 +1010,7 @@ mosquitto_broker_publish(const char *clientid,
   return rc;
 }
 
+/// Publish a copy of the payload; the caller keeps it
 MOSQ_API int
 mosquitto_broker_publish_copy(const char *clientid,
                               const char *topic,

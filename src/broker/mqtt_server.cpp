@@ -27,6 +27,15 @@
 // SOFTWARE.
 //
 
+// MqttServer: the network side of the built-in broker. One thread polls the
+// listening sockets (TCP, TLS, WebSockets, secure WebSockets and Unix
+// domain sockets) and all client connections, accepts, reads and writes
+// without blocking, does the TLS and WebSocket framing, and hands the plain
+// MQTT bytes to the Broker. The broker runs in the same thread, so it needs
+// no locks; other threads reach it with Broker::post() and wake the loop
+// through a socket pair.
+//
+
 #ifdef WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -69,6 +78,7 @@ namespace vscpbroker {
 
 namespace {
 
+// Socket helpers for Windows (Winsock) and POSIX
 #ifdef WIN32
 typedef SOCKET sock_t;
 typedef WSAPOLLFD pollfd_t;
@@ -119,11 +129,15 @@ pollSockets(pollfd_t *fds, size_t n, int timeout)
 }
 #endif
 
+// Limits: bytes read per recv() call, the most unsent output a client may
+// have before it is dropped (it does not read), and the most HTTP header
+// bytes before a WebSocket upgrade.
 const size_t READ_CHUNK       = 16384;
 const size_t MAX_OUT_BUFFER   = 64 * 1024 * 1024; // A client that does not read is dropped
 const size_t MAX_HTTP_HEADERS = 16384;
 
 bool
+/// Put a socket in non-blocking mode
 setNonBlocking(sock_t s)
 {
 #ifdef WIN32
@@ -135,6 +149,7 @@ setNonBlocking(sock_t s)
 #endif
 }
 
+/// The numeric address of a peer (IPv4-mapped IPv6 addresses as IPv4)
 std::string
 addressString(const struct sockaddr *sa)
 {
@@ -156,6 +171,7 @@ addressString(const struct sockaddr *sa)
   return "";
 }
 
+/// The queued OpenSSL errors as text (clears the queue)
 std::string
 sslErrors(void)
 {
@@ -173,6 +189,7 @@ sslErrors(void)
 }
 
 std::string
+/// Lower case copy (for HTTP header names and values)
 lower(std::string s)
 {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) tolower(c); });
@@ -180,6 +197,7 @@ lower(std::string s)
 }
 
 std::string
+/// Copy without leading and trailing white space
 trimmed(const std::string &s)
 {
   size_t b = s.find_first_not_of(" \t");
@@ -192,6 +210,10 @@ trimmed(const std::string &s)
 
 // A WebSocket frame from the server (never masked)
 std::string
+/*!
+  Build an unmasked WebSocket frame (server to client) with the 7, 16 or
+  64 bit length form as needed.
+*/
 wsFrame(uint8_t opcode, const std::string &payload)
 {
   std::string f;
@@ -216,6 +238,7 @@ wsFrame(uint8_t opcode, const std::string &payload)
 }
 
 std::string
+/// Sec-WebSocket-Accept: base64(SHA-1(key + the RFC 6455 GUID))
 wsAcceptKey(const std::string &key)
 {
   std::string src = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -228,6 +251,7 @@ wsAcceptKey(const std::string &key)
 }
 
 int
+/// OpenSSL callback giving the password of an encrypted private key file
 passwordCallback(char *buf, int size, int /*rwflag*/, void *userdata)
 {
   const std::string *pw = static_cast<const std::string *>(userdata);
@@ -260,6 +284,11 @@ pskServerCallback(SSL *ssl, const char *identity, unsigned char *psk, unsigned i
 }
 
 bool
+/*!
+  A connected pair of non-blocking sockets. Writing a byte to wr wakes the
+  poll() of the event loop, which watches rd. Windows has no socketpair(),
+  so a loopback TCP connection is used there.
+*/
 makeWakePair(intptr_t &rd, intptr_t &wr)
 {
 #ifdef WIN32
@@ -313,6 +342,7 @@ makeWakePair(intptr_t &rd, intptr_t &wr)
 // Listener and connection state
 //
 
+/// A listening endpoint: its configuration, sockets (IPv4 and IPv6) and TLS context
 struct MqttServer::Listener {
   ListenerConfig cfg;
   std::vector<intptr_t> fds;
@@ -335,6 +365,13 @@ struct MqttServer::Listener {
   }
 };
 
+/*!
+  One client connection: socket, TLS and WebSocket state, and the output
+  buffer. It is the broker's ClientLink, through which the broker sends
+  packets and closes the connection. packetEnds records where each packet
+  ends in the output, so the broker can limit how many unsent packets a
+  slow client may have (backlogFull).
+*/
 struct MqttServer::Conn : public ClientLink {
   MqttServer *server   = nullptr;
   Listener *listener   = nullptr;
@@ -413,12 +450,14 @@ struct MqttServer::Conn : public ClientLink {
 
 MqttServer::MqttServer(Broker &broker) : m_broker(broker) {}
 
+/// Stops the event loop and closes all sockets
 MqttServer::~MqttServer()
 {
   stop();
 }
 
 void
+/// Add a listener (before start())
 MqttServer::addListener(const ListenerConfig &cfg)
 {
   auto l = std::make_unique<Listener>();
@@ -427,18 +466,21 @@ MqttServer::addListener(const ListenerConfig &cfg)
 }
 
 uint16_t
+/// The port listener i is bound to (useful with port 0)
 MqttServer::boundPort(size_t i) const
 {
   return i < m_listeners.size() ? m_listeners[i]->port : 0;
 }
 
 const ListenerConfig &
+/// The configuration of listener i
 MqttServer::listenerConfig(size_t i) const
 {
   return m_listeners.at(i)->cfg;
 }
 
 void
+/// Wake the event loop (after Broker::post() from another thread)
 MqttServer::wakeup(void)
 {
   if (m_wakeWrite >= 0) {
@@ -453,6 +495,11 @@ MqttServer::wakeup(void)
 }
 
 bool
+/*!
+  Open a listener: set up its TLS context (certificates, CA, CRL, ciphers,
+  minimum version, client certificates, PSK) and bind its sockets.
+  @return false (error filled in) on failure
+*/
 MqttServer::openListener(Listener &l, std::string &error)
 {
   const ListenerConfig &cfg = l.cfg;
@@ -644,6 +691,10 @@ MqttServer::openListener(Listener &l, std::string &error)
 }
 
 bool
+/*!
+  Open all listeners and start the event loop thread. If any listener can
+  not be opened nothing is started.
+*/
 MqttServer::start(std::string &error)
 {
   if (m_running) {
@@ -687,6 +738,7 @@ MqttServer::start(std::string &error)
 }
 
 void
+/// Stop the event loop thread (clients are told) and close the listeners
 MqttServer::stop(void)
 {
   if (!m_running) {
@@ -712,6 +764,11 @@ MqttServer::stop(void)
 //
 
 void
+/*!
+  Accept up to 64 pending connections on a listening socket and register
+  them with the broker. A TLS connection starts its handshake on the first
+  read.
+*/
 MqttServer::acceptOn(Listener &l, intptr_t lfd)
 {
   for (int i = 0; i < 64; i++) {
@@ -754,7 +811,17 @@ MqttServer::acceptOn(Listener &l, intptr_t lfd)
 
 namespace {
 
-// Returns false when the connection must close
+/*!
+  Handle the HTTP upgrade request of a WebSocket connection (RFC 6455).
+  Headers are collected until the blank line (at most MAX_HTTP_HEADERS
+  bytes). A request that is not a valid upgrade to version 13 on the
+  configured path is answered with an HTTP error and closed. The "mqtt"
+  (or older "mqttv3.1") subprotocol is chosen when offered.
+  @param c The connection
+  @param wsPath The path WebSocket clients must use (empty: any)
+  @param rest Receives the bytes after the headers (the first frames)
+  @return false when the connection must close at once
+*/
 bool
 wsHandshake(MqttServer::Conn *c, const std::string &wsPath, std::string &rest)
 {
@@ -843,6 +910,14 @@ wsHandshake(MqttServer::Conn *c, const std::string &wsPath, std::string &rest)
 // Reading
 //
 
+/*!
+  The socket is readable. Completes the TLS handshake first (and takes the
+  client's identity from the PSK identity or the certificate's CN or
+  subject), then reads up to 64 chunks. Plain MQTT bytes go straight to the
+  broker. WebSocket data is unframed first: frames must be masked, control
+  frames must be short and unfragmented, text frames are refused, pings
+  are answered and a close is echoed.
+*/
 void
 MqttServer::handleRead(Conn *c)
 {
@@ -952,6 +1027,7 @@ MqttServer::handleRead(Conn *c)
       }
       data = rest;
     }
+    // Take every complete frame from the buffer
     c->wsIn += data;
     for (;;) {
       if (c->wsIn.size() < 2) {
@@ -1034,6 +1110,10 @@ MqttServer::handleRead(Conn *c)
 // Writing
 //
 
+/*!
+  Write as much of the output as the socket takes (at most 1 MB per call)
+  and drop the packet ends that have been sent.
+*/
 void
 MqttServer::flush(Conn *c)
 {
@@ -1081,6 +1161,7 @@ MqttServer::flush(Conn *c)
   }
 }
 
+/// The socket is writable: continue a TLS operation that wanted to write, then flush
 void
 MqttServer::handleWrite(Conn *c)
 {
@@ -1091,6 +1172,7 @@ MqttServer::handleWrite(Conn *c)
   flush(c);
 }
 
+/// Tell the broker a connection is gone and shut TLS down cleanly when possible
 void
 MqttServer::destroy(Conn *c)
 {
@@ -1108,6 +1190,14 @@ MqttServer::destroy(Conn *c)
 // Event loop
 //
 
+/*!
+  The event loop. Each turn polls the wake socket, the listeners and the
+  connections (at most 100 ms), runs the tasks posted to the broker,
+  accepts, reads and writes, runs the broker's timers, sends what the
+  broker produced and frees closed connections. On the way out the broker
+  tells the clients it is going away and the output gets up to one second
+  to drain.
+*/
 void
 MqttServer::run(void)
 {

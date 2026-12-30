@@ -27,6 +27,21 @@
 // SOFTWARE.
 //
 
+// Templates for topics and payloads ("{{clientid}}", "{{vscp.class}}",
+// "{{#retain}}...{{/retain}}") used by rewrite rules, plugins and the
+// daemon's own publishing.
+//
+// The syntax is a subset of Mustache: {{var}} and {{{var}}} insert a value
+// (there is no HTML escaping, so both are the same), {{#var}}...{{/var}}
+// renders its content when the value is set and true, {{^var}}...{{/var}}
+// when it is not, and {{! text}} is a comment. A value can be passed through
+// filters: {{payload|json}}, {{username|upper|trim}}.
+//
+// A template is compiled once into a tree of nodes and rendered many times
+// against a TemplateContext, which supplies the values. MessageContext is
+// the context for a message: it parses the payload as JSON or as a VSCP
+// event only when a template asks for such a value, and only once.
+//
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -51,7 +66,11 @@ namespace vscpbroker {
 
 namespace {
 
-// A frame with a Unix time stamp in nanoseconds (frame version 1)
+/*!
+  True when an event carries a Unix time stamp in nanoseconds (frame
+  version 1) instead of the original date, time and relative time stamp.
+  A year of 0xffff also marks such an event.
+*/
 bool
 nsFrame(const vscpEventEx *ex)
 {
@@ -64,6 +83,11 @@ nsFrame(const vscpEventEx *ex)
 // Variables
 //
 
+// User variables ("{{var.site}}" or "{{site}}"), set from the "variables"
+// object of the configuration. One process-wide set; readers take a shared
+// lock, so rendering in several threads does not serialize.
+
+/// The process-wide variable set
 TemplateVariables &
 TemplateVariables::instance(void)
 {
@@ -71,6 +95,7 @@ TemplateVariables::instance(void)
   return vars;
 }
 
+/// Set (or replace) a variable
 void
 TemplateVariables::set(const std::string &name, const std::string &value)
 {
@@ -78,6 +103,7 @@ TemplateVariables::set(const std::string &name, const std::string &value)
   m_vars[name] = value;
 }
 
+/// Get a variable; false if it is not set
 bool
 TemplateVariables::get(const std::string &name, std::string &value) const
 {
@@ -90,6 +116,7 @@ TemplateVariables::get(const std::string &name, std::string &value) const
   return true;
 }
 
+/// Remove a variable
 void
 TemplateVariables::erase(const std::string &name)
 {
@@ -97,6 +124,7 @@ TemplateVariables::erase(const std::string &name)
   m_vars.erase(name);
 }
 
+/// Remove all variables
 void
 TemplateVariables::clear(void)
 {
@@ -110,8 +138,10 @@ TemplateVariables::clear(void)
 
 namespace {
 
+/// Value filters: |json (escape for a JSON string), |upper, |lower, |trim, |base64
 enum Filter { F_JSON, F_UPPER, F_LOWER, F_TRIM, F_BASE64 };
 
+/// Remove leading and trailing white space
 std::string
 trimStr(const std::string &s)
 {
@@ -123,6 +153,10 @@ trimStr(const std::string &s)
   return s.substr(b, e - b + 1);
 }
 
+/*!
+  Escape a value for use inside a JSON string: quotes, backslashes and
+  control characters. Bytes of 0x80 and up (UTF-8) are kept as they are.
+*/
 void
 jsonEscape(const std::string &in, std::string &out)
 {
@@ -163,6 +197,7 @@ jsonEscape(const std::string &in, std::string &out)
   }
 }
 
+/// A section value counts as true unless it is empty, "0" or "false"
 bool
 truthy(const std::string &v)
 {
@@ -171,6 +206,10 @@ truthy(const std::string &v)
 
 } // namespace
 
+/*!
+  One element of a compiled template: literal text, a value with its
+  filters, or a (normal or inverted) section with the nodes inside it.
+*/
 struct Template::Node {
   enum Type { TEXT, VAR, SECTION, INVERTED };
   Type type = TEXT;
@@ -183,6 +222,16 @@ struct Template::Node {
 Template::Template() {}
 Template::~Template() {}
 
+/*!
+  Resolve a variable name to its kind. Besides the fixed names there are
+  "topic.N" (level N of the topic, from 0), "json.a.b.0" (a value in a JSON
+  payload), "env.NAME" (an environment variable) and "var.NAME" or a bare
+  name (a user variable). An unknown "vscp.*" name is refused, as it is
+  almost certainly a typing error.
+  @param nameIn The name from the tag
+  @param v Receives the variable
+  @return false for an invalid name
+*/
 bool
 Template::parseVar(const std::string &nameIn, TemplateVar &v)
 {
@@ -278,6 +327,16 @@ Template::parseVar(const std::string &nameIn, TemplateVar &v)
   return true;
 }
 
+/*!
+  Compile template text into a node tree. Errors (an unclosed tag or
+  section, a section closed by another name, an unknown variable or
+  filter) are reported with the position or name, so a configuration
+  mistake is found when the configuration is loaded rather than when a
+  message arrives.
+  @param text Template source
+  @param error Receives a description of the first error
+  @return true on success
+*/
 bool
 Template::compile(const std::string &text, std::string &error)
 {
@@ -285,6 +344,7 @@ Template::compile(const std::string &text, std::string &error)
   m_nodes.clear();
 
   // Open sections while parsing
+  // Sections still open, innermost last, with their names to check the closing tags
   std::vector<std::pair<Node *, std::string>> open;
   auto current = [&]() -> std::vector<std::unique_ptr<Node>> & {
     return open.empty() ? m_nodes : open.back().first->children;
@@ -317,6 +377,7 @@ Template::compile(const std::string &text, std::string &error)
       error = "Empty tag at " + std::to_string(start);
       return false;
     }
+    // The first character selects the tag type ({{{...}}} is always a value)
     char sigil = triple ? 0 : tag[0];
     if (sigil == '!') {
       continue; // Comment
@@ -348,6 +409,7 @@ Template::compile(const std::string &text, std::string &error)
     }
     auto n  = std::make_unique<Node>();
     n->type = Node::VAR;
+    // A value tag: the variable, then the filters separated by '|'
     std::vector<std::string> parts;
     size_t s = 0;
     while (true) {
@@ -395,6 +457,11 @@ Template::compile(const std::string &text, std::string &error)
 
 namespace {
 
+/*!
+  Render nodes into out. Values without filters are appended directly;
+  filtered values are built in a scratch string first. Sections recurse into
+  their children (the depth is that of the template, not of the data).
+*/
 void
 renderNodes(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateContext &ctx, std::string &out)
 {
@@ -448,6 +515,10 @@ renderNodes(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateC
   }
 }
 
+/*!
+  Search the node tree for a variable of the given kind, or with any true
+  for any variable at all.
+*/
 bool
 usesKind(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateVar::Kind kind, bool any)
 {
@@ -467,18 +538,21 @@ usesKind(const std::vector<std::unique_ptr<Template::Node>> &nodes, TemplateVar:
 
 } // namespace
 
+/// Render the template with the values of ctx, appending to out
 void
 Template::render(TemplateContext &ctx, std::string &out) const
 {
   renderNodes(m_nodes, ctx, out);
 }
 
+/// True if the template has no tags, so it renders the same every time
 bool
 Template::isConstant(void) const
 {
   return !usesKind(m_nodes, TemplateVar::USER, true);
 }
 
+/// True if the template uses a variable of the given kind
 bool
 Template::uses(TemplateVar::Kind kind) const
 {
@@ -489,6 +563,11 @@ Template::uses(TemplateVar::Kind kind) const
 // MessageContext
 //
 
+/*!
+  Payload and topic data parsed on demand by MessageContext: the JSON
+  document, the VSCP event and the topic level positions. Each is parsed at
+  most once per message, however many variables use it.
+*/
 struct MessageContext::Parsed {
   bool jsonTried = false;
   nlohmann::json json;
@@ -499,10 +578,15 @@ struct MessageContext::Parsed {
   std::vector<std::pair<size_t, size_t>> levels; // Start and length of the topic levels
 };
 
+/*!
+  A context for one message and the client that sent or receives it.
+  Either may be null; their variables are then not set.
+*/
 MessageContext::MessageContext(const ExtClient *client, const Message *msg) : m_client(client), m_msg(msg) {}
 
 MessageContext::~MessageContext() {}
 
+/// Switch to another message, dropping what was parsed for the previous one
 void
 MessageContext::setMessage(const Message *msg)
 {
@@ -512,6 +596,7 @@ MessageContext::setMessage(const Message *msg)
 
 namespace {
 
+/// Append a Unix time in UTC, formatted with strftime()
 void
 appendUtc(std::string &out, int64_t secs, const char *fmt)
 {
@@ -527,6 +612,7 @@ appendUtc(std::string &out, int64_t secs, const char *fmt)
   out += buf;
 }
 
+/// Append a JSON value: a string without quotes, anything else as JSON text, null as nothing
 void
 appendJsonValue(const nlohmann::json &j, std::string &out)
 {
@@ -540,6 +626,13 @@ appendJsonValue(const nlohmann::json &j, std::string &out)
 
 } // namespace
 
+/*!
+  Get the value of a variable for the current message and client.
+  @param v The variable
+  @param out The value is appended here
+  @return true if the value is set and not empty; sections use this to
+          decide whether to render
+*/
 bool
 MessageContext::value(const TemplateVar &v, std::string &out)
 {
@@ -604,6 +697,7 @@ MessageContext::value(const TemplateVar &v, std::string &out)
       }
       out += m->topic;
       return true;
+    // Topic levels are split once and kept as (start, length) pairs
     case TemplateVar::TOPIC_LEVEL: {
       if (!m) {
         return false;
@@ -659,6 +753,7 @@ MessageContext::value(const TemplateVar &v, std::string &out)
     case TemplateVar::TIME:
       appendUtc(out, time(nullptr), "%H:%M:%S");
       return true;
+    // Walk the path through objects (by key) and arrays (by index)
     case TemplateVar::JSON: {
       if (!m) {
         return false;

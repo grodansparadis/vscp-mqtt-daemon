@@ -28,6 +28,12 @@
 //
 //
 
+// CControlObject: the daemon itself. It reads the JSON configuration, sets
+// up logging, drops root privileges, finds the daemon's GUID, opens the
+// databases, starts the built-in broker if enabled, connects the daemon's
+// MQTT client, starts the drivers and runs the main loop (heartbeats every
+// minute, SIGHUP reloads) until it is told to stop.
+//
 #define _POSIX
 
 #ifdef WIN32
@@ -53,6 +59,7 @@
 #include <net/if_arp.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <grp.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/msg.h>
@@ -63,6 +70,7 @@
 #include <strstream>
 #endif
 
+#include <chrono>
 #include <errno.h>
 #include <pthread.h>
 
@@ -119,6 +127,7 @@ using json = nlohmann::json;
 using namespace kainjow::mustache;
 
 #define UNUSED(x) (void) (x)
+// Keeps the compiler quiet about an unused parameter
 void
 foo(const int i)
 { UNUSED(i); }
@@ -140,6 +149,7 @@ extern uint8_t __vscp_key[32]; // (256 bits / 32 bytes)
 // Construction/Destruction
 //////////////////////////////////////////////////////////////////////
 
+/// Sets the defaults; the configuration is read by init()
 CControlObject::CControlObject()
 {
   m_bQuit = false;
@@ -230,6 +240,7 @@ CControlObject::CControlObject()
 // Destructor
 //
 
+/// Closes the database and frees the mutexes and SQLite
 CControlObject::~CControlObject()
 {
 
@@ -258,6 +269,15 @@ CControlObject::~CControlObject()
 // init
 //
 
+/*!
+  Everything before the daemon runs: read the configuration, set up the
+  log sinks, change to the configured user (a failure stops the start),
+  find the GUID (from the MAC or IP address if none is configured) and
+  open the class/type and main databases.
+  @param strcfgfile The JSON configuration file
+  @param rootFolder The root folder (must exist)
+  @return false if the daemon can not run
+*/
 bool
 CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
 {
@@ -385,12 +405,23 @@ CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
       return false;
     }
 
-    if (setgid(pw.pw_gid) != 0) {
-      spdlog::error("setgid() failed. [{}]", strerror(errno));
-    }
-
-    if (setuid(pw.pw_uid) != 0) {
-      spdlog::error("setuid() failed. [{}]", strerror(errno));
+    // Already that user (systemd User=): nothing to change. Otherwise the
+    // supplementary groups (root's) are replaced by the user's, then the
+    // group and the user are set. A failure stops the start: going on would
+    // run the daemon with the privileges it was configured to give up.
+    if (getuid() != pw.pw_uid || geteuid() != pw.pw_uid) {
+      if (initgroups(pw.pw_name, pw.pw_gid) != 0) {
+        spdlog::critical("initgroups() for user {} failed. [{}]", m_runAsUser, strerror(errno));
+        return false;
+      }
+      if (setgid(pw.pw_gid) != 0) {
+        spdlog::critical("setgid() failed. [{}]", strerror(errno));
+        return false;
+      }
+      if (setuid(pw.pw_uid) != 0) {
+        spdlog::critical("setuid() failed. [{}]", strerror(errno));
+        return false;
+      }
     }
   }
 #endif
@@ -432,6 +463,11 @@ CControlObject::init(std::string &strcfgfile, std::string &rootFolder)
 /////////////////////////////////////////////////////////////////////////////
 // cleanup
 
+/*!
+  Stop the drivers, disconnect the MQTT client and stop the built-in broker
+  (which saves its state). In this order, so no driver uses the broker after
+  it is gone.
+*/
 bool
 CControlObject::cleanup(void)
 {
@@ -462,6 +498,11 @@ CControlObject::cleanup(void)
 // startBroker
 //
 
+/*!
+  Start the built-in broker if enabled, and point the daemon's client and
+  the drivers' clients that ask for it at the internal listener.
+  @return false if the broker could not be started
+*/
 bool
 CControlObject::startBroker(void)
 {
@@ -505,6 +546,11 @@ CControlObject::startBroker(void)
 // reloadConfiguration
 //
 
+/*!
+  SIGHUP: read the configuration again and reload the broker's users,
+  ACLs, variables and rewrite rules. A file that can not be read, or that
+  is invalid, leaves the running configuration as it is.
+*/
 void
 CControlObject::reloadConfiguration(void)
 {
@@ -518,17 +564,29 @@ CControlObject::reloadConfiguration(void)
     spdlog::error("controlobject: reload: can not parse {}; the old configuration is kept.", m_configFile);
     return;
   }
-  if (!m_broker.isEnabled() && !(j.contains("broker") && j["broker"].is_object() && j["broker"].value("enable", false))) {
-    spdlog::info("controlobject: reload: the internal broker is not used, nothing to reload.");
-    return;
-  }
+  // A value of the wrong type throws from json: it must not end the daemon
+  // (this runs in the main loop), so the old configuration is kept then
   std::string error;
   std::vector<std::string> changes;
-  if (!m_broker.reload(j.contains("broker") ? j["broker"] : json(),
-                       j.contains("remoteuser") ? j["remoteuser"] : json(),
-                       error,
-                       &changes)) {
-    spdlog::error("controlobject: reload: {}; the old configuration is kept.", error);
+  try {
+    bool enable = false;
+    if (j.is_object() && j.contains("broker") && j["broker"].is_object() && j["broker"].contains("enable")) {
+      enable = j["broker"]["enable"].is_boolean() && j["broker"]["enable"].get<bool>();
+    }
+    if (!m_broker.isEnabled() && !enable) {
+      spdlog::info("controlobject: reload: the internal broker is not used, nothing to reload.");
+      return;
+    }
+    if (!m_broker.reload((j.is_object() && j.contains("broker")) ? j["broker"] : json(),
+                         (j.is_object() && j.contains("remoteuser")) ? j["remoteuser"] : json(),
+                         error,
+                         &changes)) {
+      spdlog::error("controlobject: reload: {}; the old configuration is kept.", error);
+      return;
+    }
+  }
+  catch (const std::exception &ex) {
+    spdlog::error("controlobject: reload: {}; the old configuration is kept.", ex.what());
     return;
   }
   for (auto const &c : changes) {
@@ -542,6 +600,12 @@ CControlObject::reloadConfiguration(void)
 // Initialize MQTT sub system
 //
 
+/*!
+  Connect the daemon's MQTT client (retrying until the broker answers or
+  the daemon is stopped) and publish the retained daemon information:
+  server name, version, start time, drivers and the name-to-GUID index.
+  @return false if the daemon was stopped before it could connect
+*/
 bool
 CControlObject::init_mqtt()
 {
@@ -693,6 +757,7 @@ CControlObject::init_mqtt()
 
 #define CLOCK_REALTIME 0 // dummy
 
+// Windows replacements for clock_gettime() and usleep()
 static LARGE_INTEGER
 getFILETIMEoffset()
 {
@@ -776,6 +841,12 @@ usleep(__int64 usec)
 // Most work is done in the threads at the moment
 //
 
+/*!
+  Start the broker, MQTT and the drivers, then run the main loop until
+  m_bQuit is set: reloads on request, the periodic events once a minute and
+  the systemd watchdog. Cleans up before it returns.
+  @return false if something could not be started
+*/
 bool
 CControlObject::run(void)
 {
@@ -837,13 +908,11 @@ CControlObject::run(void)
   //                            MAIN - LOOP
   //-------------------------------------------------------------------------
 
-#ifdef WIN32
-  struct timeval now, old_now;
-#else
-  struct timespec now, old_now;
-#endif
-  clock_gettime(CLOCK_REALTIME, &old_now);
-  old_now.tv_sec -= 60; // Do first send right away
+  // The periodic events are timed with a monotonic clock: with the wall
+  // clock a step backwards (NTP on a device without RTC, a manual change)
+  // stopped the heartbeat until the clock had caught up again.
+  using steady = std::chrono::steady_clock;
+  steady::time_point lastPeriodic = steady::now() - std::chrono::seconds(61); // First send right away
 
   spdlog::debug("controlobject: Main loop starting...");
 
@@ -853,13 +922,11 @@ CControlObject::run(void)
       reloadConfiguration();
     }
 
-    clock_gettime(CLOCK_REALTIME, &now);
-
     // We send heartbeat every minute
-    if ((now.tv_sec - old_now.tv_sec) > 60) {
+    if ((steady::now() - lastPeriodic) > std::chrono::seconds(60)) {
 
       // Save time
-      clock_gettime(CLOCK_REALTIME, &old_now);
+      lastPeriodic = steady::now();
 
       if (!periodicEvents()) {
         spdlog::error("Failed to send automation events.");
@@ -898,6 +965,7 @@ CControlObject::run(void)
 // sendEvent
 //
 
+/// Publish an event with the daemon's MQTT client
 bool
 CControlObject::sendEvent(vscpEventEx *pex)
 {
@@ -922,6 +990,10 @@ CControlObject::sendEvent(vscpEventEx *pex)
 // periodicEvents
 //
 
+/*!
+  The events sent once a minute: level I and level II heartbeats, the
+  segment controller heartbeat and the high end server capabilities.
+*/
 bool
 CControlObject::periodicEvents(void)
 {
@@ -1058,6 +1130,11 @@ CControlObject::periodicEvents(void)
 // discovery
 //
 
+/*!
+  Called by the driver threads for every event: a node seen for the first
+  time is added to the discovery table and published (retained) on the
+  discovery topic.
+*/
 void
 CControlObject::discovery(vscpEvent *pev)
 {
@@ -1118,6 +1195,7 @@ CControlObject::discovery(vscpEvent *pev)
 // getVscpCapabilities
 //
 
+/// Fill in the VSCP capabilities array of the high end server capabilities event
 bool
 CControlObject::getVscpCapabilities(uint8_t *pCaps)
 {
@@ -1136,6 +1214,7 @@ CControlObject::getVscpCapabilities(uint8_t *pCaps)
 // startDeviceWorkerThreads
 //
 
+/// Start the enabled drivers (each in threads of its own)
 bool
 CControlObject::startDeviceWorkerThreads(void)
 {
@@ -1171,6 +1250,7 @@ CControlObject::startDeviceWorkerThreads(void)
 // stopDeviceWorkerThreads
 //
 
+/// Stop all drivers and wait for their threads
 bool
 CControlObject::stopDeviceWorkerThreads(void)
 {
@@ -1251,6 +1331,11 @@ GetAdapterInfo(int nAdapterNum, std::string &sMAC)
 //  getMacAddress
 //
 
+/*!
+  A GUID from the MAC address: FF:FF:FF:FF:FF:FF:FF:FE followed by the six
+  MAC bytes and two zero bytes. On Linux the address of eth0 is used.
+  @return false if no hardware address was found
+*/
 bool
 CControlObject::getMacAddress(cguid &guid)
 {
@@ -1446,6 +1531,7 @@ CControlObject::getMacAddress(cguid &guid)
     rv = false;
   }
 
+  close(fd);
   return rv;
 
 #endif
@@ -1455,6 +1541,12 @@ CControlObject::getMacAddress(cguid &guid)
 //  getIPAddress
 //
 
+/*!
+  A GUID from the IPv4 address of the host name: FF:FF:FF:FF:FF:FF:FF:FD,
+  the four address bytes and four zero bytes. Also used for the address in
+  the capabilities event.
+  @return false if the host name has no IPv4 address
+*/
 bool
 CControlObject::getIPAddress(cguid &guid)
 {
@@ -1470,34 +1562,28 @@ CControlObject::getIPAddress(cguid &guid)
   guid.setAt(6, 0xff);
   guid.setAt(7, 0xfd);
 
-  char szName[128];
-  gethostname(szName, sizeof(szName));
+  char szName[128] = { 0 };
+  gethostname(szName, sizeof(szName) - 1); // May not terminate a truncated name
 #if defined(_WIN32)
   LPHOSTENT lpLocalHostEntry;
 #else
   struct hostent *lpLocalHostEntry;
 #endif
   lpLocalHostEntry = gethostbyname(szName);
-  if (nullptr == lpLocalHostEntry) {
+  if (nullptr == lpLocalHostEntry || AF_INET != lpLocalHostEntry->h_addrtype || lpLocalHostEntry->h_length < 4 ||
+      nullptr == lpLocalHostEntry->h_addr_list[0]) {
     return false;
   }
 
-  // Get all local addresses
-  int idx = -1;
-  void *pAddr;
-  unsigned long localaddr[16]; // max 16 local addresses
-  do {
-    idx++;
-    localaddr[idx] = 0;
-    pAddr          = lpLocalHostEntry->h_addr_list[idx];
-    if (NULL != pAddr)
-      localaddr[idx] = *((unsigned long *) pAddr);
-  } while ((NULL != pAddr) && (idx < 16));
-
-  guid.setAt(8, (localaddr[0] >> 24) & 0xff);
-  guid.setAt(9, (localaddr[0] >> 16) & 0xff);
-  guid.setAt(10, (localaddr[0] >> 8) & 0xff);
-  guid.setAt(11, localaddr[0] & 0xff);
+  // The first address, in network order (a.b.c.d), as vscp-tcpip-daemon.
+  // It was read as an unsigned long: eight bytes from a four byte address,
+  // and on little endian machines the bytes ended up reversed (d.c.b.a).
+  uint8_t ip[4];
+  memcpy(ip, lpLocalHostEntry->h_addr_list[0], 4);
+  guid.setAt(8, ip[0]);
+  guid.setAt(9, ip[1]);
+  guid.setAt(10, ip[2]);
+  guid.setAt(11, ip[3]);
 
   guid.setAt(12, 0);
   guid.setAt(13, 0);
@@ -1511,6 +1597,8 @@ CControlObject::getIPAddress(cguid &guid)
 // readEncryptionKey
 //
 
+/// Read the 32 byte system key (64 hex digits) from a file; false if the
+/// file can not be read or the key is too short
 bool
 CControlObject::readEncryptionKey(const std::string &path)
 {
@@ -1521,11 +1609,11 @@ CControlObject::readEncryptionKey(const std::string &path)
     std::stringstream strStream;
     strStream << in.rdbuf();
     std::string hexstr = strStream.str();
-    spdlog::debug("key={}", hexstr);
+    // The key itself is never logged
     rv = (32 == vscp_hexStr2ByteArray(__vscp_key, 32, hexstr.c_str()));
   }
   catch (...) {
-    spdlog::error("[vscpl2drv-tcpipsrv] Failed to read encryption key file {}", path.c_str());
+    spdlog::error("Failed to read encryption key file {}", path.c_str());
     rv = false;
   }
 
@@ -1538,6 +1626,12 @@ CControlObject::readEncryptionKey(const std::string &path)
 // Read the configuration JSON data
 //
 
+/*!
+  Apply the configuration: general settings, logging, databases, the key,
+  the MQTT client, drivers and the built-in broker. A value of the wrong
+  type makes the configuration invalid.
+  @return false for an invalid configuration
+*/
 bool
 CControlObject::readJSON(const json &j)
 {
@@ -2134,8 +2228,10 @@ CControlObject::readJSON(const json &j)
     spdlog::debug("ReadConfig: drivers object. No drivers will be used.");
   }
   else {
-    // Level I drivers
-    if (!(j["drivers"].contains("level1") && j["drivers"]["level1"].is_object())) {
+    // Level I drivers: an array. The test was inverted (not an object), so
+    // a configuration without "level1" read a missing key of a const json,
+    // which is undefined and aborts.
+    if (j["drivers"].contains("level1") && j["drivers"]["level1"].is_array()) {
 
       spdlog::debug("ReadConfig: Level I driver config.");
 
@@ -2219,8 +2315,8 @@ CControlObject::readJSON(const json &j)
     //                                             Level II Drivers
     // ------------------------------------------------------------------------------------------------------------------------
 
-    // Level II drivers
-    if (!(j["drivers"].contains("level2") && j["drivers"]["level2"].is_object())) {
+    // Level II drivers: an array (see level I)
+    if (j["drivers"].contains("level2") && j["drivers"]["level2"].is_array()) {
       spdlog::debug("ReadConfig: Level II driver config.");
       json sub = j["drivers"]["level2"];
       for (json::iterator it = sub.begin(); it != sub.end(); ++it) {
@@ -2303,6 +2399,7 @@ CControlObject::readJSON(const json &j)
 // Read the configuration JSON file
 //
 
+/// Read and apply the JSON configuration file
 bool
 CControlObject::readConfiguration(const std::string &strcfgfile)
 {

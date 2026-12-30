@@ -100,7 +100,7 @@ All keys are optional, except `enable` to turn the broker on.
 | retain-available | true | Allow retained messages. |
 | max-retained-messages | 0 | Most retained messages (0: no limit). |
 | max-topic-alias | 10 | Topic aliases a client may use (MQTT 5). |
-| persistent-client-expiration | 0 | How long the session of an MQTT 3 persistent client is kept while it is offline: seconds or a time such as "2h", "14d", "1w", "1m" (30 days), "1y". 0 keeps it for ever. MQTT 5 clients set their own session expiry. |
+| persistent-client-expiration | 0 | How long the session of an MQTT 3 persistent client is kept while it is offline: seconds or a time such as "2h", "14d", "1w", "1m" (30 days), "1y". 0 keeps it for ever. MQTT 5 clients set their own session expiry. A session is resumed only by the user that made it: a client of another user with the same client identifier gets a new session. |
 | connect-timeout | 20 | Seconds a new connection has to send its CONNECT. |
 | upgrade-outgoing-qos | false | Send with the QoS of the subscription even when the message was published with a lower QoS. |
 | wildcard-subscriptions | true | Allow + and # in subscriptions. |
@@ -123,7 +123,7 @@ All keys are optional, except `enable` to turn the broker on.
 | bind-interface | | Linux: listen only on this network interface (as SO_BINDTODEVICE). |
 | tcp-nodelay | false | Turn off Nagle's algorithm on the connections. |
 | name | address:port | Name of the listener in the log. |
-| mount-point | | A prefix for every topic of the listener's clients. With "site1/", a client that publishes to "temp" publishes to "site1/temp", and only sees topics under "site1/" (without the prefix). |
+| mount-point | | A prefix for every topic of the listener's clients. With "site1/", a client that publishes to "temp" publishes to "site1/temp", and only sees topics under "site1/" (without the prefix). A topic that is longer than 65535 bytes with the prefix is refused. |
 | max-connections | -1 | Most clients on this listener. |
 | use-username-as-clientid | false | The client identifier is the user name, so a user can have only one connection. |
 | use-identity-as-username | false | TLS: the client must have a certificate, and its name is the user name. No password is needed. |
@@ -181,7 +181,7 @@ A failed login gets "bad user name or password" (or "not authorized" when the ad
 
 An MQTT 5 client can log in without sending its password: with the authentication method `SCRAM-SHA-512` (RFC 5802 and RFC 7677) in its CONNECT, the client and the broker prove to each other that they know the password, over AUTH packets. The client can also log in again on a running connection (re-authentication); it then gets the rights its user has at that time.
 
-SCRAM works for users with a `$7$` hash in a `password-file` (`mosquitto_passwd` of Mosquitto 2), and for the clients of dynamic security. Their hash is the PBKDF2-SHA512 salted password that SCRAM uses. Users of `remoteuser` (argon2) and `$6$` users can not use SCRAM; they log in with their password. A client that asks for another method is refused with "bad authentication method".
+SCRAM works for users with a `$7$` hash in a `password-file` (`mosquitto_passwd` of Mosquitto 2), and for the clients of dynamic security. Their hash is the PBKDF2-SHA512 salted password that SCRAM uses. Users of `remoteuser` (argon2) and `$6$` users can not use SCRAM; they log in with their password. A SCRAM login for such a user, or for a user that does not exist, gets a challenge like any other and is refused at the end as for a wrong password, so user names can not be probed (the log says why). A client that asks for another method is refused with "bad authentication method".
 
 #### TLS-PSK
 
@@ -256,7 +256,7 @@ ACLs decide who may publish to, receive from and subscribe to which topics. With
 ```
 
 * **user**: a user name, `*` for every client (anonymous ones too) or `$anonymous` for clients without a user name.
-* **topic** or **pattern**: a topic filter. In a pattern, `%c` is replaced by the client identifier and `%u` by the user name.
+* **topic** or **pattern**: a topic filter. In a pattern, `%c` is replaced by the client identifier and `%u` by the user name. A rule is not used for a client whose identifier or user name is empty or has a `+`, `#` or `/` in it, so such a client can not widen the rule.
 * **access**: `read` (receive), `write` (publish), `readwrite`, `subscribe` or `deny`. A `deny` rule wins over every other rule. To subscribe, a client needs a `read` or `subscribe` rule that covers the whole filter.
 
 `#` and `+` do not match topics that start with `$`, so `$SYS` needs a rule of its own. No client can publish to `$` topics. The exceptions are a bridge, which may publish its own connection state to `$SYS/broker/connection/<client id>/state`, and the dynamic security topic `$CONTROL/dynamic-security/v1`.
@@ -363,7 +363,7 @@ All commands of Mosquitto 2 are there: clients (`createClient`, `deleteClient`, 
 How it works with the rest of the broker:
 
 * A client that logs in with the user name of a dynamic security client is checked by dynamic security; other user names are checked against the broker's users. A disabled client can not log in, and one with a `clientid` must use that client identifier.
-* The topic access of dynamic security clients comes from their roles (and the roles of their groups), highest priority first, and then from the default access. Anonymous clients use the anonymous group when one is set. `%c` and `%u` in ACL topics are the client identifier and the user name.
+* The topic access of dynamic security clients comes from their roles (and the roles of their groups), highest priority first, and then from the default access. Anonymous clients use the anonymous group when one is set. `%c` and `%u` in ACL topics are the client identifier and the user name. When one of them is empty or has a `+`, `#` or `/` in it, an allow ACL with it does not match and a deny ACL with it denies, so a client can not widen its access by its choice of identifier.
 * Deleting or disabling a client, or changing its password or client identifier (also with `modifyClient`), disconnects it. Changes of roles, groups and ACLs apply at once, also to connected clients.
 * Dynamic security clients have user rights for VSCP events. A `vscp-rights` key in `createClient` or `modifyClient` (as `privilege` of a user) gives them others; Mosquitto ignores the key. The admin client made with the file has all rights.
 * A client may send commands when a role lets it publish to `$CONTROL/dynamic-security/v1`, or when it is a user of the configuration with admin rights. The answer is published to `$CONTROL/dynamic-security/v1/response`.
@@ -514,7 +514,7 @@ Rewrite rules change topics and payloads without a plugin. Rules with `direction
 | --- | ----------- |
 | topic | The topic filter the rule is for (wildcards allowed). Required. |
 | direction | `in` (default) or `out`. |
-| clientid, username | Regular expressions the client id or user name must match (for `out`, those of the receiver). |
+| clientid, username | Regular expressions the client id or user name must match (for `out`, those of the receiver). A client id or user name longer than 1024 bytes is not matched: a rule with such a test drops the message. |
 | new-topic | A template for the new topic. A topic that comes out empty or with wildcards drops the message. |
 | payload | A template for the new payload. |
 | qos, retain | New QoS and retain flag (out: the QoS can only go down). |

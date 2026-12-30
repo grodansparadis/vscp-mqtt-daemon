@@ -28,6 +28,18 @@
 //
 
 
+// Bridges: connections from the built-in broker to other MQTT brokers,
+// configured in the "bridges" array. Each bridge is a libmosquitto client
+// with a thread of its own that connects, reconnects with back-off and
+// moves between the configured addresses. Messages that match the bridge's
+// "out" topics are sent to the remote broker; messages the remote broker
+// sends for the "in" topics are published locally. Topic prefixes are
+// swapped on the way (local-prefix <-> remote-prefix).
+//
+// Threads: run() and the libmosquitto callbacks run in the bridge thread;
+// localMessage() is called in the broker thread. Messages for the local
+// broker are posted to the broker thread with Broker::post().
+//
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -54,6 +66,7 @@ namespace vscpbroker {
 
 namespace {
 
+/// Monotonic time in milliseconds (not affected by changes of the wall clock)
 int64_t
 nowMs(void)
 {
@@ -61,8 +74,39 @@ nowMs(void)
     .count();
 }
 
+/*!
+  Map a topic that matched from + pattern to the same topic under to.
+
+  Normally the topic starts with from and the rest is kept. A pattern of
+  "#" also matches the parent level, so "r/#" matches "r", which is
+  shorter than the prefix "r/": it is mapped to the parent level of to
+  ("l/" gives "l"). Cutting the prefix off such a topic used to throw
+  std::out_of_range and end the daemon.
+  @param topic The matched topic
+  @param from The prefix of the side the topic comes from
+  @param to The prefix of the side it goes to
+  @return The mapped topic; empty if it maps to nothing (the caller drops it)
+*/
+std::string
+remapTopic(const std::string &topic, const std::string &from, const std::string &to)
+{
+  if (topic.size() >= from.size()) {
+    return to + topic.substr(from.size());
+  }
+  std::string parent = to;
+  if (!parent.empty() && parent.back() == '/') {
+    parent.pop_back();
+  }
+  return parent;
+}
+
 } // namespace
 
+/*!
+  Create a bridge (not started). Fills in the defaults: the notification
+  topic "$SYS/broker/connection/{clientid}/state" and a restart timeout of
+  at least one second.
+*/
 Bridge::Bridge(Broker &broker, const BridgeConfig &cfg) : m_broker(broker), m_cfg(cfg)
 {
   if (m_cfg.notificationTopic.empty()) {
@@ -74,11 +118,20 @@ Bridge::Bridge(Broker &broker, const BridgeConfig &cfg) : m_broker(broker), m_cf
   m_cfg.restartTimeoutMax = std::max(m_cfg.restartTimeoutMax, m_cfg.restartTimeout);
 }
 
+/// Stops the thread and frees the libmosquitto client
 Bridge::~Bridge()
 {
   stop();
 }
 
+/*!
+  Set up the libmosquitto client (protocol version, credentials, TLS with
+  certificates or a pre-shared key, the last will that marks the bridge as
+  down) and start the bridge thread. The connection itself is made by the
+  thread.
+  @param error Receives a description on failure
+  @return true if the thread was started
+*/
 bool
 Bridge::start(std::string &error)
 {
@@ -136,6 +189,7 @@ Bridge::start(std::string &error)
     }
   }
   if (m_cfg.notifications) {
+    // The remote broker publishes "0" for us if the connection is lost
     mosquitto_will_set(m_mosq, m_cfg.notificationTopic.c_str(), 1, "0", 1, true);
   }
   mosquitto_connect_callback_set(m_mosq, &Bridge::onConnect);
@@ -149,6 +203,10 @@ Bridge::start(std::string &error)
   return true;
 }
 
+/*!
+  Stop the bridge thread (it disconnects cleanly) and free the client.
+  Safe to call more than once.
+*/
 void
 Bridge::stop(void)
 {
@@ -164,12 +222,14 @@ Bridge::stop(void)
   m_connected = false;
 }
 
+/// The address the bridge is connected to, or will try next
 BridgeAddress
 Bridge::currentAddress(void) const
 {
   return m_cfg.addresses.empty() ? BridgeAddress() : m_cfg.addresses[m_addrIndex % m_cfg.addresses.size()];
 }
 
+/// Number of outgoing messages waiting for a connection
 size_t
 Bridge::queued(void) const
 {
@@ -177,6 +237,12 @@ Bridge::queued(void) const
   return m_queue.size();
 }
 
+/*!
+  Decide whether the bridge should be connected now, by start type:
+  automatic always; once until the first connection is lost; lazy when
+  at least "threshold" messages are queued, staying connected until
+  "idle-timeout" seconds pass without traffic.
+*/
 bool
 Bridge::shouldConnect(int64_t now)
 {
@@ -194,6 +260,15 @@ Bridge::shouldConnect(int64_t now)
   }
 }
 
+/*!
+  The bridge thread. Each turn it connects or disconnects as
+  shouldConnect() says, sends the queued messages, checks whether the
+  primary address is back and runs one libmosquitto network step (at most
+  100 ms). After a failed connection attempt or a lost connection the next
+  attempt waits restart-timeout seconds, doubled each time up to
+  restart-timeout-max. On the way out the bridge marks itself as down and
+  disconnects cleanly.
+*/
 void
 Bridge::run(void)
 {
@@ -283,6 +358,11 @@ Bridge::run(void)
   }
 }
 
+/*!
+  Send the messages queued while the bridge was not connected, oldest
+  first. The queue lock is held while sending so a message from
+  localMessage() can not overtake the queue.
+*/
 void
 Bridge::sendQueued(void)
 {
@@ -298,6 +378,7 @@ Bridge::sendQueued(void)
   m_lastActivity = nowMs();
 }
 
+/// Close the test connection to the primary address, if one is open
 void
 Bridge::closeProbe(void)
 {
@@ -311,6 +392,14 @@ Bridge::closeProbe(void)
   }
 }
 
+/*!
+  When connected to a secondary address (and not round robin), test every
+  primary-retry seconds whether the first address accepts a TCP
+  connection. The test is a non-blocking connect() polled on later turns,
+  so the bridge thread never waits for it; an attempt that has not
+  completed after five seconds is given up. When the first address answers
+  the bridge disconnects and reconnects there.
+*/
 void
 Bridge::checkPrimary(int64_t now)
 {
@@ -416,6 +505,11 @@ Bridge::checkPrimary(int64_t now)
   m_nextAttempt = now;
 }
 
+/*!
+  Publish the bridge state ("1" up, "0" down) on the notification topic of
+  the local broker, retained. The remote broker gets the same through the
+  bridge's own messages and last will.
+*/
 void
 Bridge::notify(bool up)
 {
@@ -431,6 +525,11 @@ Bridge::notify(bool up)
   m_broker.post([this, m]() { m_broker.publish(m); });
 }
 
+/*!
+  libmosquitto connect callback (bridge thread). On success: subscribe to
+  the "in" topics on the remote broker (MQTT 5 with No Local, so what the
+  bridge sends is not echoed back) and publish the "up" notifications.
+*/
 void
 Bridge::onConnect(struct mosquitto *m, void *obj, int rc)
 {
@@ -464,6 +563,7 @@ Bridge::onConnect(struct mosquitto *m, void *obj, int rc)
   self->notify(true);
 }
 
+/// libmosquitto disconnect callback (bridge thread): publish the "down" notification
 void
 Bridge::onDisconnect(struct mosquitto * /*m*/, void *obj, int rc)
 {
@@ -475,6 +575,12 @@ Bridge::onDisconnect(struct mosquitto * /*m*/, void *obj, int rc)
   }
 }
 
+/*!
+  libmosquitto message callback (bridge thread): a message from the remote
+  broker. The first "in" topic that matches maps it to the local prefix,
+  limits the QoS to the topic's QoS and hands it to the broker thread. The
+  message is marked with the bridge name so it is not sent back out.
+*/
 void
 Bridge::onMessage(struct mosquitto * /*m*/, void *obj, const struct mosquitto_message *msg)
 {
@@ -489,7 +595,7 @@ Bridge::onMessage(struct mosquitto * /*m*/, void *obj, const struct mosquitto_me
       continue;
     }
     Message lm;
-    lm.topic        = t.localPrefix + topic.substr(t.remotePrefix.size());
+    lm.topic        = remapTopic(topic, t.remotePrefix, t.localPrefix);
     lm.payload      = std::string((const char *) msg->payload, (size_t) msg->payloadlen);
     lm.qos          = (uint8_t) std::min(msg->qos, (int) t.qos);
     lm.retain       = msg->retain;
@@ -502,6 +608,12 @@ Bridge::onMessage(struct mosquitto * /*m*/, void *obj, const struct mosquitto_me
   }
 }
 
+/*!
+  Called in the broker thread for every message routed locally. The first
+  "out" topic that matches maps it to the remote prefix. When connected and
+  nothing is queued it is published at once; otherwise it is queued, and
+  the oldest messages are dropped when the queue is over queue-size.
+*/
 void
 Bridge::localMessage(const MessagePtr &msg)
 {
@@ -516,7 +628,10 @@ Bridge::localMessage(const MessagePtr &msg)
       continue;
     }
     Out o;
-    o.topic  = t.remotePrefix + msg->topic.substr(t.localPrefix.size());
+    o.topic = remapTopic(msg->topic, t.localPrefix, t.remotePrefix);
+    if (!isValidTopicName(o.topic)) {
+      return; // Maps to no topic, or to one too long
+    }
     o.payload = msg->payload;
     o.qos    = std::min((int) msg->qos, (int) t.qos);
     o.retain = m_cfg.outgoingRetain && msg->retain;

@@ -40,6 +40,21 @@
   SOFTWARE.
 */
 
+/*
+  The C interface for plugins of the built-in MQTT broker of mqttvscpd.
+
+  A plugin is a shared library listed under "plugins" in the broker
+  configuration. It exports vscp_broker_plugin_version, vscp_broker_plugin_init,
+  vscp_broker_plugin_cleanup and the hooks it needs, all with the types
+  below and the names vscp_broker_plugin_<name>. Several plugins may be
+  loaded; they are asked in their configured order, after dynamic security
+  and the rewrite rules, and the first that allows or denies decides.
+
+  Threads: init and cleanup are called from the thread that starts and
+  stops the broker. Every hook is called from the broker's network thread,
+  one at a time, so a plugin needs no locks for its own state, but it must
+  not block: the broker serves no client while a hook runs.
+*/
 #ifndef VSCP_BROKER_PLUGIN_H
 #define VSCP_BROKER_PLUGIN_H
 
