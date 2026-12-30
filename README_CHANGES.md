@@ -7,7 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
-## v26.12.185 - 2026-12-30
+## v26.12.187 - 2026-12-30
 
 - Docs: link to the documentation at the top of the README
 - Broker security fix: a persistent session (clean start not set) could be resumed by another user with the same client identifier, who then got the messages queued for the first user and its subscriptions. Now a session is resumed only by the user that made it; for another user a new session is started (logged)
@@ -16,6 +16,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 - Broker security fix: SCRAM told an unknown user apart from a wrong password (the challenge failed at once); now an unknown user gets a made-up challenge and fails only at the proof, and an iteration count above 10 000 000 is refused. A refused CONNECT no longer sends the internal reason text to the client (only "Bad user name or password" or "Not authorized"), and a refused address gets the same reason code as a bad password
 - Broker fix: crashes from clients: a topic or filter with very many levels overflowed the stack (matching and freeing the subscription tree are no longer recursive, and topics and filters longer than 65535 bytes are refused); a `rewrite` rule with a regular expression on the client identifier or user name overflowed the stack on long values (values over 1024 bytes no longer match, and the message is dropped); a bridge topic that matched the parent level of a `#` pattern (`r` for `r/#`) threw an exception; a dynamic security command with a value of the wrong type (`"count": "ten"`) threw an exception (now an error reply, and the other commands of the request still run)
 - Broker fix: service durations with more than 19 digits threw an exception; long values now saturate. Client identifiers assigned by the broker come from OpenSSL's random generator (they came from `std::mt19937_64`, which can be predicted), and the internal user's secret no longer falls back to a value from the clock when there is no randomness (the daemon stops instead)
+- Broker fix: a bridge could send a message twice, or break its connection (the remote then dropped it), when messages went out while it was connected: libmosquitto was not told that two threads use the bridge's client (`mosquitto_threaded_set`), so both wrote to the socket. Seen on macOS (ServiceNetTest.BridgePrefixParentLevel)
 - Fix: `runasuser` is fail-closed: an unknown user, or a failed `initgroups()`, `setgid()` or `setuid()`, now stops the daemon at start (before, it logged an error and went on as root). The supplementary groups of root are dropped. Nothing is done when the daemon already runs as that user
 - Fix: the pid file is `/var/run/mqttvscpd.pid`; it was `/var/run/vscpd.pid`, the pid file of vscp-tcpip-daemon, which mqttvscpd overwrote and removed. It is removed at exit only if the daemon wrote it. The signal handlers only set flags (they called `fprintf` and could hang)
 - Fix: reloading a configuration with a value of the wrong type (`"enable": "yes"`) ended the daemon; now the reload fails with an error and the daemon goes on. A configuration without `level1` or `level2` drivers ended the daemon at start

@@ -145,6 +145,11 @@ Bridge::start(std::string &error)
     error = "Bridge " + m_cfg.name + ": mosquitto_new failed";
     return false;
   }
+  // The bridge thread runs mosquitto_loop() and the broker thread publishes
+  // (localMessage): libmosquitto must know, or a publish writes to the socket
+  // from the broker thread while the bridge thread writes too, which can send
+  // a packet twice or corrupt the stream (and the remote drops the connection)
+  mosquitto_threaded_set(m_mosq, true);
   int version = MQTT_PROTOCOL_V311;
   if (m_cfg.protocolVersion == 5) {
     version = MQTT_PROTOCOL_V5;
