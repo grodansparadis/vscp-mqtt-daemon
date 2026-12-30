@@ -1089,21 +1089,34 @@ TEST_F(ServiceNetTest, BridgePrefixParentLevel)
   });
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   Broker *rb = remote.broker.get();
-  rb->post([rb]() {
-    Message m;
-    m.topic   = "r";
-    m.payload = "x";
-    rb->publish(m);
-  });
-  EXPECT_TRUE(waitFor(
-    [&]() {
-      std::lock_guard<std::mutex> lock(localMutex);
-      return !local.empty();
-    },
-    8000));
+  // Published again until it comes in: the bridge is "connected" when the
+  // remote accepted it, which can be before its subscription is in place
+  // there (and a reconnect starts that over), and a QoS 0 message published
+  // before that is not for it. A lost subscription still fails here.
+  bool in       = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (!in && std::chrono::steady_clock::now() < deadline) {
+    rb->post([rb]() {
+      Message m;
+      m.topic   = "r";
+      m.payload = "x";
+      rb->publish(m);
+    });
+    in = waitFor(
+      [&]() {
+        std::lock_guard<std::mutex> lock(localMutex);
+        return !local.empty();
+      },
+      300);
+  }
+  EXPECT_TRUE(in);
   {
+    // Copies may still be on their way: each one must be "l"
     std::lock_guard<std::mutex> lock(localMutex);
-    EXPECT_EQ(local, (std::vector<std::string>{ "l" }));
+    ASSERT_FALSE(local.empty());
+    for (auto const &topic : local) {
+      EXPECT_EQ(topic, "l");
+    }
   }
   svc.stop();
 }

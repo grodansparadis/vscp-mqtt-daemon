@@ -7,7 +7,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
-## v26.12.183 - 2026-12-30
+## v26.12.185 - 2026-12-30
 
 - Docs: link to the documentation at the top of the README
 - Broker security fix: a persistent session (clean start not set) could be resumed by another user with the same client identifier, who then got the messages queued for the first user and its subscriptions. Now a session is resumed only by the user that made it; for another user a new session is started (logged)
@@ -26,6 +26,7 @@ tagged, rename **Unreleased** to the version and date, and start a new
 - Test: Topic.MaximumLength, Topic.DeepFilter, DynSec.WrongValueTypes, DynSec.PatternValuesWithWildcards, Service.Durations, ServiceNetTest.BridgePrefixParentLevel, HookBrokerTest.RewriteLongClientId, BrokerTest.MountPointTopicTooLong, BrokerTest.SessionNotResumedByAnotherUser. The test client no longer waits forever when other packets come before a SUBACK
 
 - CI: a release workflow (`.github/workflows/release.yml`): a pushed version tag builds everything with the build workflows, checks the checksums and every Debian package (bookworm, trixie and Ubuntu; amd64, arm64, armhf), names the files by distribution as before, publishes the release with its section of README_CHANGES.md as the notes, and starts the PDF manual. Run by hand it is a dry run
+- Test: ServiceNetTest.BridgePrefixParentLevel publishes on the remote broker again until the message comes in (it failed on macOS when the bridge reconnected before its subscription was in place)
 
 ## v26.12.177 - 2026-12-28
 
