@@ -6,6 +6,8 @@ on:
       - main
       - master
   pull_request:
+  # Called by release.yml for a release (and its dry run)
+  workflow_call:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true

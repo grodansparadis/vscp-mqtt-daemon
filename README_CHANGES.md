@@ -7,6 +7,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+## v26.12.183 - 2026-12-30
+
 - Docs: link to the documentation at the top of the README
 - Broker security fix: a persistent session (clean start not set) could be resumed by another user with the same client identifier, who then got the messages queued for the first user and its subscriptions. Now a session is resumed only by the user that made it; for another user a new session is started (logged)
 - Broker security fix: with a `mount-point`, a topic of up to 65535 bytes became longer than MQTT allows once the mount point was put in front, and was sent with a wrong length, so a client could put packets of its own into the stream to other subscribers. Such a publish, or a will with such a topic, is now refused
@@ -22,6 +24,8 @@ tagged, rename **Unreleased** to the version and date, and start a new
 - Fix: the encryption key is no longer written to the log, a socket was not closed when the MAC address was read, driver libraries are unloaded when a driver fails to start, the periodic work uses a monotonic clock (a change of the system time could stop it), and two driver log messages had a wrong format and threw
 - Code: comments for the source files (file overviews, functions and classes), and license headers restored in `mqtt_plugin.cpp`, `mqtt_plugin.h` and `mqtt_dynsec.h`
 - Test: Topic.MaximumLength, Topic.DeepFilter, DynSec.WrongValueTypes, DynSec.PatternValuesWithWildcards, Service.Durations, ServiceNetTest.BridgePrefixParentLevel, HookBrokerTest.RewriteLongClientId, BrokerTest.MountPointTopicTooLong, BrokerTest.SessionNotResumedByAnotherUser. The test client no longer waits forever when other packets come before a SUBACK
+
+- CI: a release workflow (`.github/workflows/release.yml`): a pushed version tag builds everything with the build workflows, checks the checksums and every Debian package (bookworm, trixie and Ubuntu; amd64, arm64, armhf), names the files by distribution as before, publishes the release with its section of README_CHANGES.md as the notes, and starts the PDF manual. Run by hand it is a dry run
 
 ## v26.12.177 - 2026-12-28
 

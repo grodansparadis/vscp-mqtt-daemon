@@ -1,0 +1,262 @@
+# A release, made when a version tag is pushed:
+#
+#   1. check: the tag is a release version, v<major>.<minor>.<patch> (an
+#      optional suffix like "-alpha" makes a pre-release), it is the version
+#      the builds give the tagged commit (scripts/update-version.sh: year,
+#      month and the number of first-parent commits), and README_CHANGES.md
+#      has a section "## <tag> - <date>" for it
+#   2. the files, built by the build workflows (called here, so they are built
+#      the same way as on every push): Linux (Ubuntu 22.04 and 24.04, Debian
+#      amd64), Raspberry Pi OS (arm64, armhf), each Debian based one for
+#      bookworm and trixie, macOS and Windows. Every Debian package must be
+#      there, with the version
+#   3. release: the GitHub release, with that section of README_CHANGES.md as
+#      its notes and every file and checksum file attached
+#   4. the PDF manual: docs-pdf.yml is started for the tag. A release made
+#      with the built-in GITHUB_TOKEN does not start it by itself.
+#
+# The builds of Ubuntu and Debian give their packages the same name, so the
+# distribution is put in the name: mqttvscpd-<version>-Linux-x64_bookworm.deb,
+# ..._trixie, ..._ubuntu22, ..._ubuntu24. The VSCP apt repository
+# (https://apt.vscp.org), which takes the Debian packages with its next
+# update, tells the distributions apart by these names.
+#
+# To release: rename the "Unreleased" section of README_CHANGES.md to
+# "## v<version> - <date>", where the version is the one that commit will
+# have (year.month.<git rev-list --count --first-parent HEAD after the
+# commit>), commit, and push the commit and then the tag on it:
+#
+#   git tag -a v<version> -m v<version> && git push origin main v<version>
+#
+# Run by hand (Actions -> Release -> Run workflow) it is a dry run: it builds
+# the branch and checks and collects everything as for its version, keeps the
+# result as the artifact "release-dry-run", and publishes nothing.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The version counts the commits
+
+      - name: Tag, version and changes
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The version the builds give this commit
+          GITHUB_ENV= bash scripts/update-version.sh
+          version="$(sed -n 's/^#define MQTTVSCPD_VERSION_STRING "\(.*\)"/\1/p' src/version.h)"
+          if [ -z "$version" ]; then
+            echo "::error file=src/version.h::No MQTTVSCPD_VERSION_STRING"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$version"
+            echo "::notice::Dry run for $tag (the version of this commit)"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::The tag $tag is not a release version (v<major>.<minor>.<patch>, with an optional -suffix)"
+            exit 1
+          fi
+          base="${tag%%-*}"
+          if [ "${base#v}" != "$version" ]; then
+            echo "::error::The tag $tag is not the version the builds give its commit ($version)"
+            exit 1
+          fi
+          echo "::notice::Release $tag, packages $version"
+          if ! grep -qE "^## ${tag//./\\.}( |$)" README_CHANGES.md; then
+            msg="README_CHANGES.md has no section \"## $tag - <date>\""
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              echo "::error file=README_CHANGES.md::$msg"
+              exit 1
+            fi
+            echo "::warning file=README_CHANGES.md::$msg (the dry run goes on)"
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            if [ "$tag" != "$base" ]; then echo "prerelease=true"; else echo "prerelease=false"; fi
+          } >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: check
+    uses: ./.github/workflows/ci-linux.yml
+
+  raspberry-pi:
+    needs: check
+    uses: ./.github/workflows/ci-raspberry-pi.yml
+
+  macos:
+    needs: check
+    uses: ./.github/workflows/ci-macos.yml
+
+  windows:
+    needs: check
+    uses: ./.github/workflows/ci-windows.yml
+
+  release:
+    needs: [check, linux, raspberry-pi, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the release and upload the files
+      actions: write # Start the PDF manual workflow
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Collect the files
+        uses: actions/download-artifact@v8
+        with:
+          pattern: mqttvscpd-*
+          path: artifacts
+
+      - name: Check the files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          bad=0
+          for a in artifacts/*/; do
+            build="$(basename "$a")"
+            # The build's checksums, each file in its own folder
+            while IFS= read -r s; do
+              (cd "$(dirname "$s")" && sha256sum -c "$(basename "$s")")
+            done < <(find "$a" -type f \( -name 'SHA256SUMS' -o -name '*.sha256' \))
+            # The distribution, from the build's name
+            case "$build" in
+              *-ubuntu-22.04) tag=_ubuntu22 ;;
+              *-ubuntu-24.04) tag=_ubuntu24 ;;
+              *-bookworm) tag=_bookworm ;;
+              *-trixie) tag=_trixie ;;
+              *-macOS|*-Windows) tag= ;;
+              *) echo "::error::Unknown build $build"; bad=1; continue ;;
+            esac
+            while IFS= read -r f; do
+              n="$(basename "$f")"
+              case "$n" in
+                *.tar.gz) n="${n%.tar.gz}${tag}.tar.gz" ;;
+                *) n="${n%.*}${tag}.${n##*.}" ;;
+              esac
+              if [ -e "dist/$n" ]; then
+                echo "::error::$n is in more than one build"
+                bad=1
+              fi
+              cp "$f" "dist/$n"
+            done < <(find "$a" -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' \
+                                          -o -name '*.tgz' -o -name '*.zip' -o -name '*.exe' \) \
+                                       -not -path '*/_CPack_Packages/*')
+          done
+          # Checksums for the new names: one file each, and one for all
+          (cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done && sha256sum $(ls | grep -v '\.sha256$') > SHA256SUMS)
+          ls -l dist
+          # The Debian packages: each distribution and architecture, with the
+          # version and with dependencies
+          check_deb() {
+            local d="dist/$1" arch="$2"
+            if [ ! -f "$d" ]; then
+              echo "::error::No Debian package $1"
+              bad=1
+              return
+            fi
+            local v
+            v="$(dpkg-deb -f "$d" Version)"
+            if [ "${v%%-*}" != "$VERSION" ]; then
+              echo "::error::$1 has the version $v, not $VERSION"
+              bad=1
+            fi
+            if [ "$(dpkg-deb -f "$d" Architecture)" != "$arch" ]; then
+              echo "::error::$1 is for $(dpkg-deb -f "$d" Architecture), not $arch"
+              bad=1
+            fi
+            if [ -z "$(dpkg-deb -f "$d" Depends)" ]; then
+              echo "::error::$1 has no Depends"
+              bad=1
+            fi
+          }
+          for distro in bookworm trixie; do
+            check_deb "mqttvscpd-${VERSION}-Linux-x64_${distro}.deb" amd64
+            check_deb "mqttvscpd-${VERSION}-Linux-arm64_${distro}.deb" arm64
+            check_deb "mqttvscpd-${VERSION}-Linux-armhf_${distro}.deb" armhf
+          done
+          for ubuntu in ubuntu22 ubuntu24; do
+            check_deb "mqttvscpd-${VERSION}-Linux-x64_${ubuntu}.deb" amd64
+          done
+          exit $bad
+
+      - name: Release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The section of README_CHANGES.md for the tag, without its heading
+          awk -v tag="$TAG" '
+            /^## / { if (found) exit; split($0, h, " "); if (h[2] == tag) { found = 1; next } }
+            found { print }
+          ' README_CHANGES.md | sed -e '/./,$!d' > notes.md
+          [ -s notes.md ] || echo "No changes are listed for $TAG in README_CHANGES.md." > notes.md
+          {
+            echo
+            echo "## Files"
+            echo
+            for f in dist/*; do
+              case "$f" in dist/SHA256SUMS*|*.sha256) ;; *) echo "- \`${f#dist/}\`" ;; esac
+            done
+            echo
+            echo "The Debian packages are also in the VSCP apt repository: https://apt.vscp.org"
+            echo "The \`SHA256SUMS\` and \`*.sha256\` files have the checksums (\`sha256sum -c <file>\`)."
+            echo "The manual: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/ (attached as a PDF)."
+          } >> notes.md
+          cat notes.md
+
+      - name: Keep the dry run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run
+          path: |
+            dist/
+            notes.md
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=()
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::The release $TAG is there already: its files are replaced"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" dist/*
+          fi
+
+      - name: Start the PDF manual
+        if: github.ref_type == 'tag'
+        run: gh workflow run docs-pdf.yml --ref "${{ github.event.repository.default_branch }}" -f tag="$TAG"
