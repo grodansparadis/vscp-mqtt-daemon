@@ -13,7 +13,7 @@
     MOSQ_EVT_PSK_KEY       identity "mosq-psk" has key 0102030405060708
     MOSQ_EVT_TICK, MOSQ_EVT_DISCONNECT, MOSQ_EVT_RELOAD   counted (test_mosq_count)
 
-  The MIT License (MIT) - Copyright (C) 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+  The MIT License (MIT) - Copyright (C) 2000-2027 Ake Hedman, the VSCP project <info@vscp.org>
 */
 
 #include <stdbool.h>

@@ -1,7 +1,7 @@
 // Tests of the example plugins in examples/broker: each is loaded into the
 // broker and does what its description says.
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 #include "broker_harness.h"
 

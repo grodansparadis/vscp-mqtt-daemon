@@ -3,7 +3,7 @@
   user "nope" is refused, topic "secret/#" is closed, messages with the
   payload "drop" are dropped, and the client events are counted.
 
-  The MIT License (MIT) - Copyright (C) 2000-2026 Ake Hedman, the VSCP project
+  The MIT License (MIT) - Copyright (C) 2000-2027 Ake Hedman, the VSCP project
 */
 
 #include "vscp_broker_plugin.h"

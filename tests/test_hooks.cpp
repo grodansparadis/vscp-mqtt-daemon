@@ -2,7 +2,7 @@
 // Mosquitto plugins, the $CONTROL/broker/v1 API and the bridge's return to
 // its first address.
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 #include "broker_harness.h"
 

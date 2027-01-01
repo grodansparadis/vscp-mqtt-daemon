@@ -2,7 +2,7 @@
 // Mosquitto bridges (try_private), dynamic security, plugins, TLS-PSK keys
 // and the bridge's addresses and start types.
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 #include "broker_harness.h"
 

@@ -137,7 +137,7 @@ The whole source code is published under the MIT license. Consider the different
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, shall be licensed as above, without any additional terms or conditions.
 
 -----
-Copyright (C) 2000-2026 Åke Hedman and contributors, the VSCP project - MIT license.
+Copyright (C) 2000-2027 Åke Hedman and contributors, the VSCP project - MIT license.
 
 ## Manual as PDF
 

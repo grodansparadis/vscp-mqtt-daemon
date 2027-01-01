@@ -14,7 +14,7 @@
                      "[<client id>] " before the payload, on "tagged/#"
     on_disconnected, on_tick, on_reload  counted (test_plugin_v2_count)
 
-  The MIT License (MIT) - Copyright (C) 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+  The MIT License (MIT) - Copyright (C) 2000-2027 Ake Hedman, the VSCP project <info@vscp.org>
 */
 
 #include "vscp_broker_plugin.h"

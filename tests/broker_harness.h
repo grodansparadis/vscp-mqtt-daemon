@@ -2,7 +2,7 @@
 //
 // A fake network link and an MQTT client for tests of the broker core.
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 #ifndef MQTTVSCPD_TESTS_BROKER_HARNESS_H
 #define MQTTVSCPD_TESTS_BROKER_HARNESS_H

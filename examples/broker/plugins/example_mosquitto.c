@@ -38,7 +38,7 @@
   The broker's functions (mosquitto_callback_register and so on) are found
   in the program that loads the plugin.
 
-  The MIT License (MIT) - Copyright (C) 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+  The MIT License (MIT) - Copyright (C) 2000-2027 Ake Hedman, the VSCP project <info@vscp.org>
 */
 
 #include <mosquitto.h>

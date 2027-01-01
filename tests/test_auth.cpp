@@ -1,6 +1,6 @@
 // Tests of users, rights, remotes and ACLs
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 #include <gtest/gtest.h>
 

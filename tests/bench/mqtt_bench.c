@@ -10,7 +10,7 @@
 //
 // Subscribers subscribe to bench/#. See docs/internal_mqtt_broker_performance.md.
 //
-// The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+// The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 #define _GNU_SOURCE
 #include <mosquitto.h>
 #include <pthread.h>

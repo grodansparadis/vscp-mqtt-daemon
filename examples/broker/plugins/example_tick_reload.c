@@ -25,7 +25,7 @@
         "options": { "interval": "30", "banned": "mallory" } }
     ]
 
-  The MIT License (MIT) - Copyright (C) 2000-2026 Ake Hedman, the VSCP project <info@vscp.org>
+  The MIT License (MIT) - Copyright (C) 2000-2027 Ake Hedman, the VSCP project <info@vscp.org>
 */
 
 #include "vscp_broker_plugin.h"

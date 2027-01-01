@@ -9,7 +9,7 @@
 # Needs mosquitto_pub, mosquitto_sub and (for the TLS tests) openssl.
 # Set MQTTVSCPD_INTEROP_KEEP=1 to keep the logs of a passing run.
 #
-# The MIT License (MIT) - Copyright © 2000-2026 Ake Hedman, the VSCP project
+# The MIT License (MIT) - Copyright © 2000-2027 Ake Hedman, the VSCP project
 
 import base64
 import json
