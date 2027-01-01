@@ -1,46 +1,21 @@
-# Setting up the System
+# Setting up the system
 
-The VSCP MQTT Daemon is easy to setup. Just install the server and then configure the drivers you want to use. It is recommended to set up a local MQTT broker also but one can use one of the [public MQTT brokers](https://mntolia.com/10-free-public-private-mqtt-brokers-for-testing-prototyping/) for testing. Mosquitto is a very populöar choice that we recommend.
+The VSCP MQTT daemon (`mqttvscpd`) runs on Linux (including Raspberry Pi),
+macOS and Windows. Setting it up takes three steps:
 
-## Setting up the system on Linux
+1. Install the daemon: from the VSCP apt repository, from a release download
+   or built from source.
+2. Give it an MQTT broker: its own [internal broker](internal_mqtt_broker.md)
+   or an external one such as Mosquitto.
+3. Edit the configuration file and start the daemon.
 
-To install the VSCP MQTT daemon on Linux/Unix you need to install the binary package or build the system from source. The build process is simple and it usually don't give any problems. You can find the latest binaries and source files [here](https://github.com/grodansparadis/vscp/releases)
+## Linux
 
-### Installing from binary package (preferred install method)
+### Install with apt (recommended)
 
-The binary package is supplied as a Debian package. This should work as an installation method on all distribution's that can handle Debian packages. There are currently two variants available. 
-
-   * **x86_64** should work on a Debian/Ubuntu or other Debian derived 64-bit system.
-   * **arm7hf** should work on any arm7 system like Raspberry Pi.
-
-You find the Debian package [here](https://github.com/grodansparadis/vscp/releases). Download the package for your architecture and install with
-
-When this is written the 15.0.0 release is the latest and the Debian package is named **vscpd_15.0.0-1_amd64.deb** Installing this package with
- 
-
-```bash
-    sudo apt install ./vscpd_15.0.0-1_amd64.deb
-```
-
-after downloading the file.
-
-When you have installed the package you can enable and start the VSCP MQTT daemon with
-
-```bash
-systemctl enable vscpd
-systemctl start vscpd
-```
-
-But the install script should normally do this for you automatically.
-
-Thats it! You can start to work with VSCP.
-
-Now read the section about configuring your system.
-
-### Install with apt
-
-Released packages (`mqttvscpd`) are served by the signed VSCP apt repository
-[apt.vscp.org](https://apt.vscp.org), for Debian and Raspberry Pi OS (bookworm and trixie) and Ubuntu (jammy and noble).
+Released packages are served by the signed VSCP apt repository
+[apt.vscp.org](https://apt.vscp.org), for Debian and Raspberry Pi OS (bookworm
+and trixie) and Ubuntu (jammy and noble). The package is called `mqttvscpd`.
 Add the repository once:
 
 ```bash
@@ -52,366 +27,323 @@ echo "deb [signed-by=/usr/share/keyrings/vscp-archive-keyring.gpg] https://apt.v
 sudo apt update
 ```
 
-then install with
+then install the daemon with
 
 ```bash
 sudo apt install mqttvscpd
 ```
 
-and `sudo apt upgrade` brings new releases. Not every release is built for
-every distribution and architecture: if apt does not find the package or the
-newest version, take it from the
-[releases page](https://github.com/grodansparadis/vscp-mqtt-daemon/releases). See the
-[VSCP apt repository](https://github.com/grodansparadis/vscp/wiki/VSCP-apt-repository) wiki page for more.
+From then on `sudo apt upgrade` brings new releases. See the
+[VSCP apt repository](https://github.com/grodansparadis/vscp/wiki/VSCP-apt-repository)
+wiki page for more.
 
-### Building binaries from source
+Debian and Raspberry Pi OS get packages for amd64, arm64 and armhf. Ubuntu
+gets amd64 only.
 
-#### Step 1
+### Install a downloaded package
 
-Prepare the build environment with
+Every release on the
+[releases page](https://github.com/grodansparadis/vscp-mqtt-daemon/releases)
+has a Debian package for each distribution and architecture:
+
+| File name ends with | For |
+| --- | --- |
+| `-Linux-x64_bookworm.deb` | Debian 12 bookworm, 64-bit PC |
+| `-Linux-x64_trixie.deb` | Debian 13 trixie, 64-bit PC |
+| `-Linux-x64_ubuntu22.deb` | Ubuntu 22.04 jammy, 64-bit PC |
+| `-Linux-x64_ubuntu24.deb` | Ubuntu 24.04 noble, 64-bit PC |
+| `-Linux-arm64_bookworm.deb`, `-Linux-arm64_trixie.deb` | 64-bit Raspberry Pi OS and other arm64 boards |
+| `-Linux-armhf_bookworm.deb`, `-Linux-armhf_trixie.deb` | 32-bit Raspberry Pi OS and other armv7 boards |
+
+Take the package for your release: `cat /etc/os-release` shows it
+(`VERSION_CODENAME`). Packages are not interchangeable between releases:
+trixie renamed the OpenSSL and curl library packages, so a bookworm package
+stops on trixie with "Depends: libssl3 but it is not installable". Install
+with apt so that the dependencies are installed too, for example
 
 ```bash
-sudo apt update
-sudo apt install build-essential cmake
-sudo apt install git libssl-dev libsystemd-dev libexpat-dev libwrap0-dev libz-dev libmosquitto-dev libsodium-dev libgtest-dev pandoc libcurl4-openssl-dev
-```    
-to install the build tools and required libraries. `libwebsockets-dev` is needed on older versions of vscp.
-
-#### Step 2
-
-The source tar/zip files for vscpd is available at [GitHub](https://github.com/grodansparadis/vscp/releases). Download the latest version and unpack in the folder of your choice. .
-
-Unpack the source in a folder of your choice with
-
-```bash
-tar -zxvf file
+sudo apt install ./mqttvscpd-26.12.187-Linux-x64_trixie.deb
 ```
 
-or
+Each file has a `.sha256` file next to it, and `SHA256SUMS` lists them all.
+
+### What the package installs
+
+| What | Where |
+| --- | --- |
+| The daemon | `/usr/sbin/mqttvscpd` |
+| Configuration | `/etc/vscp/mqttvscpd.json` (kept on upgrade), with a short example in `/etc/vscp/mqttvscpd.json.min-example` |
+| Encryption key | `/etc/vscp/vscp.key` (readable only by the `vscp` user) |
+| Certificates | `/etc/vscp/certs` |
+| Databases | `/var/lib/vscp/vscp_events.sqlite3` (the VSCP class and type database) and `/var/lib/vscp/vscp.sqlite3`, shared with the VSCP TCP/IP daemon |
+| Daemon data (broker persistence and more) | `/var/lib/vscp/mqttvscpd` |
+| Drivers | `/var/lib/vscp/drivers/level1` and `/var/lib/vscp/drivers/level2` |
+| Log | `/var/log/vscp/mqttvscpd.log`, rotated by logrotate |
+| Service | `/lib/systemd/system/mqttvscpd.service` |
+| Helper programs | `/usr/bin/download-event-db`, `/usr/bin/vscp_eth_to_guid`, `/usr/bin/vscp_ip_to_guid`, `/usr/sbin/mqttvscpd-move-databases` |
+
+The package also creates the system user and group `vscp`, which the daemon
+runs as, and enables and starts the service. More on the layout is in
+[Files and directory structure](files_and_directory_structure.md).
+
+Versions before the databases moved kept them in `/var/lib/vscp/mqttvscpd`.
+On an upgrade the package runs `mqttvscpd-move-databases`, which offers to
+move them and update the configuration file. You can run it yourself later:
+`sudo mqttvscpd-move-databases`.
+
+### Start, stop and check the service
 
 ```bash
-unzip file
+sudo systemctl status mqttvscpd     # is it running?
+sudo systemctl restart mqttvscpd    # after a change to the configuration file
+sudo systemctl reload mqttvscpd     # reload users and access rules only
+sudo systemctl stop mqttvscpd
+sudo systemctl disable mqttvscpd    # do not start at boot
+journalctl -u mqttvscpd -f          # follow the service log
 ```
 
+The service runs `/usr/sbin/mqttvscpd -s -c /etc/vscp/mqttvscpd.json` as user
+`vscp`, tells systemd when it is ready (`Type=notify`) and is restarted 20
+seconds after a crash.
 
-If you want to use bleeding edge source use git and clone the repository with
+### Run it in a terminal
+
+To see why the daemon does not start, stop the service and run the daemon in
+the foreground as the `vscp` user. Messages are then written to the terminal:
 
 ```bash
-git clone -j4 --recurse-submodules https://github.com/grodansparadis/vscp.git
-```    
-
-*Note* For a production system choosing a stable release version is strongly recommended.
-
-You can also download a zip of the latest bleeding edge source by clicking on the 'clone and download' button at
-[GitHub](https://github.com/grodansparadis/vscp).
-
-```
-git clone -j4 --recurse-submodules https://github.com/grodansparadis/vscp
+sudo systemctl stop mqttvscpd
+sudo -u vscp /usr/sbin/mqttvscpd -s -c /etc/vscp/mqttvscpd.json
 ```
 
-Enter the 'vscp' folder created by the unpacking/clone process
+Stop it with **ctrl+c**. The daemon becomes the user named by `runasuser` in
+the configuration file. So if you start it as root, it switches to that user,
+and it stops if the user does not exist. If you start it as another user, it
+cannot switch, so start it as that user or set `runasuser` to `""`.
 
-####  Step 3
+The command line options are:
 
-Enter the VSCP project folder ('vscp') and do
+| Option | Meaning |
+| --- | --- |
+| `-s` | Run in the foreground instead of as a background daemon. |
+| `-c file` | The configuration file. Default `/etc/vscp/mqttvscpd.json` (`C:\ProgramData\vscp\mqttvscpd.json` on Windows). |
+| `-r folder` | The root folder for the daemon's files. Default `/var/lib/vscp/mqttvscpd/`. |
+| `-k key` | The 32-byte encryption key as 64 hexadecimal characters, instead of the key file. |
+| `-d flags` | Debug flags (only logged). |
+| `-v` | Print the version and exit. |
+| `-g` | Print the license and exit. |
+| `-h` | Print help and exit. |
+
+See also [Startup switches](startup_switches.md) and
+[Solving problems](solving_problems.md).
+
+## Raspberry Pi
+
+The daemon runs on every Raspberry Pi with Raspberry Pi OS, and setting it up
+is the same as on other Linux systems: use apt, or take the `arm64` or
+`armhf` package for your release from the releases page.
+
+- **arm64** is for the 64-bit Raspberry Pi OS.
+- **armhf** is for the 32-bit Raspberry Pi OS (armv7 with hardware floating
+  point).
+
+`dpkg --print-architecture` shows which one you have (`arm64` or `armhf`), and
+`cat /etc/os-release` shows the release (bookworm or trixie).
+
+The same packages work on other boards with Debian bookworm or trixie, such
+as BeagleBone.
+
+## macOS
+
+Each release has `mqttvscpd-<version>-Darwin-arm64.tar.gz` (and a `.zip`) for
+Macs with Apple silicon. The archive has the installed layout under
+`usr/local`:
+
+| What | Where in the archive |
+| --- | --- |
+| The daemon | `usr/local/sbin/mqttvscpd` |
+| Libraries | `usr/local/lib/libvscp_*.dylib` |
+| Configuration and key | `usr/local/etc/vscp/mqttvscpd.json`, `usr/local/etc/vscp/vscp.key` |
+| Databases and certificates | `usr/local/share/mqttvscp/` |
+| Man page | `usr/local/share/man/man8/mqttvscpd.8` |
+
+The daemon uses libraries from [Homebrew](https://brew.sh). Install them, and
+then the files:
 
 ```bash
-cd vscp
-mkdir build
+brew install mosquitto libsodium openssl expat cjson
+tar -xzf mqttvscpd-26.12.187-Darwin-arm64.tar.gz
+sudo cp -R mqttvscpd-26.12.187-Darwin-arm64/usr/local/ /usr/local/
+```
+
+The configuration file has Linux paths (`/var/lib/vscp`, `/var/log/vscp`) and
+runs as user `vscp`. Create the folders or change the paths, and set
+`runasuser` to `""` or to an existing user. Copy the class and type database
+in place:
+
+```bash
+sudo mkdir -p /var/lib/vscp/mqttvscpd /var/log/vscp
+sudo cp /usr/local/share/mqttvscp/database/vscp_events.sqlite3 /var/lib/vscp/
+```
+
+Then run the daemon in the foreground:
+
+```bash
+sudo /usr/local/sbin/mqttvscpd -s -c /usr/local/etc/vscp/mqttvscpd.json
+```
+
+No launchd service is installed. To start the daemon at boot, write a
+launchd property list that runs the command above.
+
+## Windows
+
+Each release has an installer, `mqttvscpd-<version>-Windows-x64.exe`, and a
+`.zip` with the same files, for 64-bit Windows. The installer puts the files
+in `C:\Program Files\vscp`:
+
+| What | Where |
+| --- | --- |
+| The daemon and its DLLs | `bin\mqttvscpd.exe` |
+| Configuration and key | `config\mqttvscpd.json`, `config\vscp.key` |
+| Databases and certificates | `share\mqttvscp\` |
+
+Without `-c` the daemon reads `C:\ProgramData\vscp\mqttvscpd.json`. Copy the
+configuration file there, or give its path with `-c`. The configuration file
+has Linux paths: change the database, key, certificate and log paths to
+Windows ones. `runasuser` is not used on Windows. Then run the daemon in a
+terminal:
+
+```powershell
+& "C:\Program Files\vscp\bin\mqttvscpd.exe" -s -c C:\ProgramData\vscp\mqttvscpd.json
+```
+
+The daemon is not a Windows service itself. To run it as one, use a service
+wrapper such as [NSSM](https://nssm.cc/) or
+[WinSW](https://github.com/winsw/winsw), with the command above.
+
+## Build from source
+
+The source is on [GitHub](https://github.com/grodansparadis/vscp-mqtt-daemon).
+Take a release tag for a production system. The main branch has the newest
+code.
+
+```bash
+git clone https://github.com/grodansparadis/vscp-mqtt-daemon.git
+cd vscp-mqtt-daemon
+```
+
+No submodules are needed: CMake downloads the VSCP common code and its
+third-party libraries when it configures the build.
+
+### Linux
+
+Install the build tools and libraries (Debian, Ubuntu and Raspberry Pi OS):
+
+```bash
+sudo apt install build-essential cmake pkg-config git \
+  libmosquitto-dev libsodium-dev libssl-dev libsqlite3-dev libsystemd-dev \
+  libexpat1-dev libcurl4-openssl-dev pandoc
+```
+
+`pandoc` builds the man pages. Without it, add `-DMQTTVSCPD_BUILD_MANPAGES=OFF`
+to the first cmake command below. Then build:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+```
+
+The best way to install your own build is as a Debian package. The package
+creates the `vscp` user and the folders, installs the service and starts it,
+as a released package does:
+
+```bash
 cd build
-cmake ..
-sudo make install
+cpack -G DEB
+sudo apt install ./mqttvscpd-*.deb
 ```
 
-Use 
+`sudo cmake --install build` also works, but only copies files. It installs
+to `/usr/local` by default, while the service file runs `/usr/sbin/mqttvscpd`
+and the package scripts are not run. Use `-DCMAKE_INSTALL_PREFIX=/usr` when
+you configure, and create the `vscp` user and the folders yourself.
 
-```
-cmake -DCMAKE_BUILD_TYPE=Release ..
-```
-
-or
-
-```
-cmake -DCMAKE_BUILD_TYPE=Debug ..
-```
-
-to specify build type.
-
-This builds amd installs the system.
-
-The service should be installed and be started automatically. Id it does not use the following commands
+To build and run the tests of the internal broker:
 
 ```bash
-sudo systemctl enable vscpd
-sudo systemctl start vscpd
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMQTTVSCPD_BUILD_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-    
-It is also possible to run the daemon as any other program with  
+The tests need `libgtest-dev` and `mosquitto-clients`.
+
+### macOS
 
 ```bash
-/usr/local/bin/vscpd -s
+brew install openssl expat mosquitto curl cjson libsodium pkgconf
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix openssl);$(brew --prefix expat);$(brew --prefix mosquitto);$(brew --prefix curl);$(brew --prefix cjson);$(brew --prefix libsodium)"
+cmake --build build --parallel
 ```
 
-this is probably the best test to do on a newly installed system to see that the daemon starts properly as error messages will be shown in the terminal windows in this mode.  Terminate the daemon with **ctrl+c**  
-    
-Default install directory is */usr/sbin*
+`cd build && cpack` makes the `.tar.gz` archive.
 
-----
+### Windows
 
-If you want to use SysVInit to SystemD instead of there is an init file in the service/sysvinit folder. Issue
+You need Visual Studio (with C++) and [vcpkg](https://vcpkg.io). vcpkg
+installs the libraries listed in `vcpkg.json` when CMake configures:
 
-```
-make install_sysvinit
-```
-
-to install and then
-
-```
-sudo /etc/init.d/vscpd start to start
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=C:/src/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build build --config Release --parallel
 ```
 
-to start the service
-
-
-## Setting up the system on Rasperry Pi
-
-The [Raspberry Pi](https://www.raspberrypi.org/) is a very nice single board computer and a perfect match for VSCP & Friends. __The VSCP MQTT daemon should work on all Raspberry Pi's except the RPi1 with 256 MB memory where the SSL lib probably fails due to out of memory.__ 
-
-If the startup script does not work or if you experience other startup problems you may need to update the firmware of your Raspberry Pi with **rpi-update**
-
-VSCP & Friends has been tested and works very well on Raspberry Pi. 
-
-The setup is the same as on other Unix systems so the instructions to [setup VSCP & Friends on a Linux system](./setting_up_the_system_on_linux.md) can be used. 
-
-
-
-## Setting up the system on Beaglebone
-
-[Beaglebone](https://beagleboard.org/bone) is a very nice board and VSCP & Friends is a perfect match for it if you are using distributions based on Debian wheezy or later.
-
-VSCP & Friends has been tested and works very well on Beaglebone Black. The setup is the same as on other Unix systems so the instructions to [setup VSCP & Friends on a Unix system](./setting_up_the_system_on_linux.md) can be used.
-
-
-## Setting up the system on Windows
-
-The VSCP MQTT daemon is not (yet) available on Windows. You can however use Windows Subsystem for Linux (WSL) to run it if you like. With the system installed follow the Linux install instructions. The main problem is that the daemon is not yet available as a service on Windows. This is something that will be added in the future. However the VSCP MQTT daemon compiles and runs just fine on windows.
-
-### Compile and run on Windows
-
-Firts make a folder **build** and enter it
-
-```bash
-mkdir build
-cd build
-```
-
-If vcpkg is installed on the G: drive and the vcpkg triplet is x64-windows the following cmake commands can be used to compile the VSCP MQTT daemon on Windows.
-
-```bash
-cmake .. -G "Visual Studio 18 2026" -DVCPKG_TARGET_TRIPLET=x64-windows  -D CMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=G:\vcpkg\scripts\buildsystems\vcpkg.cmake
-```
-
-Build with
-
-```bash
-cmake --build . --config Release
-```
-
-
-
-
-#### Run as sercice
-  * http://nssm.cc/
-  * https://github.com/winsw/winsw/
-  * https://github.com/kflu/serman
-  * https://stackoverflow.com/questions/3582108/create-windows-service-from-executable
-
-
-## Setting up the system on MacOS
-
-t.b.d.
-
-### Related Links
-
-
-*  opkg package manager - https://wiki.openwrt.org/doc/techref/opkg
-*  Reflashing - http://circuitco.com/support/index.php?title=Updating_The_Software
-*  Setting up CAN - https://github.com/digitalbond/canbus-beaglebone
-*  Testing CAN - https://groups.google.com/forum/#!msg/beagleboard/MLJFSCh_J-w/fX1r6E_AvIoJ
-* http://e2e.ti.com/support/arm/sitara_arm/f/791/t/154560.aspx?pi69795=2
-*  Touch screen - http://www.carcomputer.co.uk/index.php?/monitors/hdmi-monitors/lilliput-fa1011-np/c/t-10.1-hdmi-touch-screen-monitor
-*  
-
-
- 
-## Getting VSCPD working on an embedded ArchLinuxArm system
-
-ArchLinux is a light-weight Linux distribution which provides a minimalistic framework to start with and gives the user full control on what he wants to do.
-More information on ArchLinux: https://www.archlinux.org/
-
-ArchLinuxArm is the port of ArchLinux packages to popular ARM devices and boards. The minimalistic nature of Arch makes it an excellent candidate to run on embedded devices.
-More information on ArchLinuxArm: https://archlinuxarm.org/
-
-To get up and running with an embedded board and Arch, it's advised to have an x86 host machine with Linux (any distribution will do) installed. This makes partitioning of the SD cards easier.
-
-This guide has been tested with both a Beagleboard-Xm (TI) and a Wandboard (Freescale IMX). Both are ARMV7H architectures.
-
-We're assuming that the embedded devices is running without a display and as such are only building **vscpd**.
-
-### Step 1: Install ArchLinuxArm
-
-The ArchLinuxArm website details the installation instructions for each supported target on their website. Examples for [Wandboard](https://archlinuxarm.org/platforms/armv7/freescale/wandboard) and [Beagleboard-Xm](https://archlinuxarm.org/platforms/armv7/ti/beagleboard-xm).
-
-After installing, connect the board to your network (assuming DHCP). You can SSH to the board by using the default hostname "alarm" or alternatively, look up the IP address assigned by the DHCP server. The default user and password is also set to "alarm". Root password is "root".
-
-If the connection fails, it's time to bring out a serial cable and see what's going wrong. Default serial port settings are 115200baud, 8bits, no parity. For Wandboard you'll need a null-modem serial cable.
-    
-### Step 2: Change hostname, user and password
-
-Having default names for the host and users isn't the best way to have a secured system. So: [Change the hostname](https://wiki.archlinux.org/index.php/Network_configuration#Set_the_hostname),
-
-[add a user](https://wiki.archlinux.org/index.php/users_and_groups#Example_adding_a_user) 
-
-and [remove](https://wiki.archlinux.org/index.php/users_and_groups#Other_examples_of_user_management) the default 'alarm' user. Don't forget to change the root password!
-
-Obviously, this is a good point to setup network settings, time & date (ntpd) etc etc. The [ArchLinux Wiki](https://wiki.archlinux.org/) is an excellent source of information and applicable to ArchLinuxArm since they're using the same packages.
-    
-### Step 3: Update and install required packages
-
-    
-One of the obvious differences to Debian based systems, is that Arch is using [pacman](https://wiki.archlinux.org/index.php/Pacman) (no, not the game) as a package manager. It takes some getting used to but is extremely user friendly. Rebuilding packages is a breeze as you'll see.
-
-These commands need to be executed with root privileges, so:
-
-```bash
-    su
-```    
-    
-and provide your root password.
-
-To run a full system upgrade:
-
-```bash
-pacman -Syu
-```
-
-To install a package, simply enter:
-
-```bash
-pacman -S xxx
-```
-
-where xxx is the package name.
-
-Following packages are required for this guide:
-
-*  git
-*  gcc
-*  make
-*  libpcap
-*  fakeroot
-*  screen  
-    
-Remember to exit root
-
-```bash
-exit
-```
-    
-It's a good idea to reboot at this point.
-
-
-###  Step 4: Get the VSCP sources
-
-    
-You can follow step 7 above or since we have GIT installed:
-
-```bash
-git clone https://github.com/grodansparadis/vscp.git
-```
-
-In a location you choose.
-
-### Step 5: build VSCP
-
-As root (su), do:
-
-```bash
-cd vscp_software
-./configure --enable-ssl
-```
-    
-Modify the makefile so that vscpd is not added to the init.d system, by commenting these two lines in the Makefile.
-
-```bash 
-#	$(INSTALL_PROGRAM) -b -m755 vscpd.startup_script_debian /etc/init.d/vscpd
-#	update-rc.d vscpd defaults
-```
-    
-Start the installation. Optionally, you can use **screen** again.
-
-```bash
-make install
-```
-
-### Step 6: install vscpd in systemd
-
-Write the following, as root, to 
-
-/etc/systemd/system/vscpd.service:
-
-    [Unit]
-    Description=Very Simple Control Protocol Daemon
-    [Service] 
-    Type=forking 
-    PIDFile=/var/run/vscpd/vscpd.pid 
-    ExecStart=-/usr/local/bin/mqtt-vscpd
-    TimeoutStopSec=1
-    RuntimeDirectory=vscpd
-    [Install]
-    WantedBy=multi-user.target
-
-Refresh systemd by running
-
-```bash
-systemctl daemon-reload
-```
-    
-You can now start and stop vscpd by doing
-
-```bash
-systemctl start vscpd
-systemctl stop vscpd
-```
-    
-The service will be automatically started upon power up when you do
-
-```bash
-systemctl enable vscpd
-```
-    
-
-## Installing vscpd on Windows
-
-The current version 15.0 is not (yet) available on Windows. You can however use Windows Subsystem for Linux (WSL) to run it if you like. Install instructions is [here](http://localhost:3000). With the system installed follow the Linux install instructions.
-
-
-## MQTT
-
-From this version MQTT is central and the vscp server **must have** a MQTT broker to function. Initial configurations files use the Mosquitto test server (test.mosquitto.org:1883) which is open and free to use for testing. There are other [free and open brokers](https://mntolia.com/10-free-public-private-mqtt-brokers-for-testing-prototyping/) available for test. In a full production environment you should almost always setup your own broker or subscribe to some of the brokers that are available (such as the ones in the lin above).
-
-To test, debug and do work with the vscp MQTT daemon server you also need a MQTT client. We use the [VSCP Works tool](https://github.com/grodansparadis/vscp-works-qt) for much of our work. This tool is currently being rewritten and MQTT support and other functionality is added as time goes.
-
-For development we use the Mosquitto client tools. The main tools we use are [mosquitto_pub](https://mosquitto.org/man/mosquitto_pub-1.html) and [mosquitto_sub](https://mosquitto.org/man/mosquitto_sub-1.html). On a debian based system you can install them with
+Change the vcpkg path to where you installed it. `cd build; cpack -C Release`
+makes the `.zip` archive, and also the installer when
+[NSIS](https://nsis.sourceforge.io) is installed.
+
+## The MQTT broker
+
+The daemon needs an MQTT broker. It can be the daemon's own:
+
+- **The internal broker.** Set `enable` to `true` in the `broker` section of
+  the configuration file, and point the `mqtt` section (`host`, `port`, `user`
+  and `password`) at it. It supports MQTT 3.1, 3.1.1 and 5, TLS, WebSockets,
+  users, access control, bridges and persistence. See
+  [The internal MQTT broker](internal_mqtt_broker.md).
+- **An external broker**, such as [Mosquitto](https://mosquitto.org), on the
+  same machine or elsewhere. Set `host` and `port` in the `mqtt` section. To
+  install Mosquitto on Debian, Ubuntu or Raspberry Pi OS:
+  `sudo apt install mosquitto`. See
+  [Setting up a Mosquitto MQTT broker](mosquitto_set_up_broker.md).
+
+The installed configuration file points at the public test broker
+`test.mosquitto.org`. That is fine for a first try, but anyone can read what
+is sent there, so use your own broker for real work.
+
+To watch and send messages, install the Mosquitto command line clients
+[mosquitto_sub](https://mosquitto.org/man/mosquitto_sub-1.html) and
+[mosquitto_pub](https://mosquitto.org/man/mosquitto_pub-1.html), which most
+examples in this documentation use:
 
 ```bash
 sudo apt install mosquitto-clients
+mosquitto_sub -h localhost -t 'vscp/#' -t 'vscp-daemon/#' -v
 ```
 
-Most samples in this documentation referee to these tools in some way.
+This shows the events that the installed configuration publishes
+(`vscp/...`) and the daemon's own status topics (`vscp-daemon/...`).
 
-Another MQTT tool that is useful to have installed is the [MQTT Explore](http://mqtt-explorer.com/).
+[VSCP Works](https://github.com/grodansparadis/vscp-works-qt) and
+[MQTT Explorer](http://mqtt-explorer.com/) are graphical tools for the same
+work.
 
+## Next step
+
+Read [The configuration file](configuring_the_vscp_daemon.md) to set the
+daemon's GUID, broker, topics and drivers.
 
 [filename](./bottom_copyright.md ':include')

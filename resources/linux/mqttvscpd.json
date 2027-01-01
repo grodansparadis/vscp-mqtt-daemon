@@ -130,19 +130,19 @@
         "format": "json"
       },
       {
-        "topic": "vscp/{{guid}}publish/topic/xml",
+        "topic": "vscp/{{guid}}/publish/topic/xml",
         "qos": 0,
         "retain": false,
         "format": "xml"
       },
       {
-        "topic": "vscp/{{guid}}publish/topic/string",
+        "topic": "vscp/{{guid}}/publish/topic/string",
         "qos": 0,
         "retain": false,
         "format": "string"
       },
       {
-        "topic": "vscp/{{guid}}publish/topic/binary",
+        "topic": "vscp/{{guid}}/publish/topic/binary",
         "qos": 0,
         "retain": false,
         "format": "binary"
@@ -245,25 +245,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -365,25 +365,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -485,25 +485,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -605,25 +605,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -725,25 +725,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -843,25 +843,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -961,25 +961,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -1079,25 +1079,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -1197,25 +1197,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -1315,25 +1315,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -1433,25 +1433,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"
@@ -1551,25 +1551,25 @@
           },
           "publish": [
             {
-              "topic": "vscp/{{guid}}publish/topic/json",
+              "topic": "vscp/{{guid}}/publish/topic/json",
               "qos": 0,
               "retain": false,
               "format": "json"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/xml",
+              "topic": "vscp/{{guid}}/publish/topic/xml",
               "qos": 0,
               "retain": false,
               "format": "xml"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/string",
+              "topic": "vscp/{{guid}}/publish/topic/string",
               "qos": 0,
               "retain": false,
               "format": "string"
             },
             {
-              "topic": "vscp/{{guid}}publish/topic/binary",
+              "topic": "vscp/{{guid}}/publish/topic/binary",
               "qos": 0,
               "retain": false,
               "format": "binary"

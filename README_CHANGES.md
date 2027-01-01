@@ -7,6 +7,16 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Docs: rewrote the setup guide (`docs/setting_up_the_system.md`) for the
+  current packages, apt repository, service, macOS and Windows downloads,
+  build and internal broker
+- Docs: corrected the startup switches page and the man page (options,
+  defaults, files and signals of mqttvscpd)
+- Configuration: added the missing `/` after `{{guid}}` in the example
+  publish topics of `mqttvscpd.json`
+- Configuration: `mqttvscpd.json.min-example` uses the shared database folder
+  `/var/lib/vscp`
+
 ## v26.12.187 - 2026-12-30
 
 - Docs: link to the documentation at the top of the README
