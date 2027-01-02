@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "vscpd",
-  "version-string": "27.1.191",
+  "version-string": "27.1.193",
   "description": "The VSCP MQTT daemon",
   "dependencies": [
     "curl",
