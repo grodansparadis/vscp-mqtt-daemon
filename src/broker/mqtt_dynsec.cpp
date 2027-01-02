@@ -42,6 +42,7 @@
 // and control commands use the data together.
 //
 #include "mqtt_dynsec.h"
+#include "mqtt_file.h"
 #include "mqtt_crypto.h"
 #include "mqtt_topic.h"
 
@@ -207,8 +208,8 @@ DynamicSecurity::load(const std::string &file,
 
 /*!
   Write the configuration to the file. It is written to "file.new" first
-  and renamed over the file, so a crash or a full disk never leaves a
-  half-written file.
+  (mode 0600: it holds the password hashes) and renamed over the file, so a
+  crash or a full disk never leaves a half-written file.
 */
 bool
 DynamicSecurity::save(std::string &error) const
@@ -219,6 +220,11 @@ DynamicSecurity::save(std::string &error) const
   }
   std::string tmp = m_file + ".new";
   {
+    // The file holds the password hashes: readable by the owner only
+    if (!createPrivateFile(tmp)) {
+      error = "Dynamic security: can not create " + tmp;
+      return false;
+    }
     std::ofstream out(tmp, std::ios::trunc);
     if (!out) {
       error = "Dynamic security: can not write " + tmp;
@@ -230,10 +236,7 @@ DynamicSecurity::save(std::string &error) const
       return false;
     }
   }
-#ifdef WIN32
-  std::remove(m_file.c_str());
-#endif
-  if (std::rename(tmp.c_str(), m_file.c_str()) != 0) {
+  if (!replaceFile(tmp, m_file)) {
     error = "Dynamic security: can not replace " + m_file;
     return false;
   }
@@ -291,26 +294,34 @@ DynamicSecurity::parseAcl(const json &j, Acl &acl, std::string &error) const
 /*!
   Replace the whole configuration with the content of a dynamic security
   document. Group membership is read from the groups' "clients" lists, as
-  Mosquitto stores it, and kept with each client.
-  @return false (error filled in) for an invalid document
+  Mosquitto stores it, and kept with each client. All or nothing: the new
+  configuration is built aside and replaces the current one only when the
+  whole document is valid, so a bad file (at start or on a reload) never
+  leaves a half loaded configuration.
+  @return false (error filled in, configuration unchanged) for an invalid
+          document
 */
 bool
 DynamicSecurity::fromJson(const json &j, std::string &error)
 {
-  std::lock_guard<std::recursive_mutex> lock(m_mutex);
-  m_clients.clear();
-  m_groups.clear();
-  m_roles.clear();
-  m_default = { { "publishClientSend", false }, { "publishClientReceive", true }, { "subscribe", false }, { "unsubscribe", true } };
-  m_anonymousGroup.clear();
   if (!j.is_object()) {
     error = "Dynamic security: the file is not a JSON object";
     return false;
   }
+  std::map<std::string, Client> clients;
+  std::map<std::string, Group> groups;
+  std::map<std::string, Role> roles;
+  std::map<std::string, bool> def = { { "publishClientSend", false },
+                                      { "publishClientReceive", true },
+                                      { "subscribe", false },
+                                      { "unsubscribe", true } };
+  std::string anonymousGroup;
+  // A value of the wrong type (a string for "disabled", say) throws
+  try {
   if (j.contains("defaultACLAccess") && j["defaultACLAccess"].is_object()) {
     for (auto &it : j["defaultACLAccess"].items()) {
       if (it.value().is_boolean()) {
-        m_default[it.key()] = it.value().get<bool>();
+        def[it.key()] = it.value().get<bool>();
       }
     }
   }
@@ -328,7 +339,7 @@ DynamicSecurity::fromJson(const json &j, std::string &error)
       r.acls.push_back(a);
     }
     if (!r.name.empty()) {
-      m_roles[r.name] = r;
+      roles[r.name] = r;
     }
   }
   for (auto const &jc : j.value("clients", json::array())) {
@@ -354,7 +365,7 @@ DynamicSecurity::fromJson(const json &j, std::string &error)
     if (jc.contains("vscp-rights") && jc["vscp-rights"].is_string()) {
       c.vscpRights = parseRights(jc["vscp-rights"].get<std::string>());
     }
-    m_clients[c.username] = c;
+    clients[c.username] = c;
   }
   for (auto const &jg : j.value("groups", json::array())) {
     Group g;
@@ -370,8 +381,8 @@ DynamicSecurity::fromJson(const json &j, std::string &error)
     // Mosquitto keeps the members in the group
     for (auto const &m : jg.value("clients", json::array())) {
       std::string u = str(m, "username");
-      auto it       = m_clients.find(u);
-      if (it == m_clients.end()) {
+      auto it       = clients.find(u);
+      if (it == clients.end()) {
         continue;
       }
       int prio = m.contains("priority") && m["priority"].is_number_integer() ? m["priority"].get<int>() : -1;
@@ -380,11 +391,23 @@ DynamicSecurity::fromJson(const json &j, std::string &error)
         gl.push_back(RoleRef{ g.name, prio });
       }
     }
-    m_groups[g.name] = g;
+    groups[g.name] = g;
   }
   if (j.contains("anonymousGroup") && j["anonymousGroup"].is_string()) {
-    m_anonymousGroup = j["anonymousGroup"].get<std::string>();
+    anonymousGroup = j["anonymousGroup"].get<std::string>();
   }
+  }
+  catch (const std::exception &e) {
+    error = std::string("Dynamic security: invalid value in the file: ") + e.what();
+    return false;
+  }
+
+  std::lock_guard<std::recursive_mutex> lock(m_mutex);
+  m_clients        = std::move(clients);
+  m_groups         = std::move(groups);
+  m_roles          = std::move(roles);
+  m_default        = std::move(def);
+  m_anonymousGroup = std::move(anonymousGroup);
   return true;
 }
 

@@ -377,6 +377,15 @@ writeVarInt(std::string &out, uint32_t value);
 bool
 isValidUtf8(const std::string &str);
 
+/// The largest remaining length of an MQTT packet (four length bytes); a
+/// longer packet can not be encoded
+const uint32_t MAX_REMAINING_LENGTH = 268435455;
+
+/// The largest payload a message from a plugin may carry: a PUBLISH also
+/// holds the topic, the packet identifier and properties, so room is kept
+/// for those (64 KiB topic, 4 KiB identifier and properties)
+const size_t MAX_PLUGIN_PAYLOAD = MAX_REMAINING_LENGTH - 65535 - 4096;
+
 // Size of a PUBLISH packet as it would be encoded
 size_t
 publishPacketSize(uint8_t version, const PublishPacket &pkt);

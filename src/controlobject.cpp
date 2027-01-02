@@ -50,6 +50,7 @@
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/sockios.h>
+#include <ifaddrs.h>
 #endif
 #ifdef __APPLE__
 #include <ifaddrs.h>
@@ -107,6 +108,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <array>
 
 #include <mustache.hpp>
 #include <nlohmann/json.hpp> // Needs C++11  -std=c++11
@@ -1333,7 +1335,12 @@ GetAdapterInfo(int nAdapterNum, std::string &sMAC)
 
 /*!
   A GUID from the MAC address: FF:FF:FF:FF:FF:FF:FF:FE followed by the six
-  MAC bytes and two zero bytes. On Linux the address of eth0 is used.
+  MAC bytes and two zero bytes. On Linux eth0 is used when there is one (so
+  the GUID of an existing installation stays the same); otherwise the first
+  interface, in name order, with a factory assigned (universally administered)
+  address, and only if there is none one with a locally administered address
+  (bridges, docker, veth: often random at every boot). Loopback interfaces
+  and all-zero addresses are skipped.
   @return false if no hardware address was found
 */
 bool
@@ -1434,7 +1441,7 @@ CControlObject::getMacAddress(cguid &guid)
 
   if (getifaddrs(&iflist) == 0) {
     for (cur = iflist; cur; cur = cur->ifa_next) {
-      if ((cur->ifa_addr->sa_family == AF_LINK) && cur->ifa_addr) {
+      if (cur->ifa_addr && (cur->ifa_addr->sa_family == AF_LINK)) {
         struct sockaddr_dl *sdl = (struct sockaddr_dl *) cur->ifa_addr;
         if (sdl->sdl_alen == 6) {
           unsigned char *mac = (unsigned char *) LLADDR(sdl);
@@ -1482,57 +1489,83 @@ CControlObject::getMacAddress(cguid &guid)
   return rv;
 
 #else
-  // cat /sys/class/net/eth0/address
-  bool rv = true;
-  struct ifreq s;
-  int fd;
-
   // Clear the GUID
   guid.clear();
 
-  fd = socket(PF_INET, SOCK_DGRAM, IPPROTO_IP);
-  if (-1 == fd) {
+  struct ifaddrs *iflist = nullptr;
+  if (getifaddrs(&iflist) != 0) {
+    spdlog::error("Failed to get hardware address (getifaddrs: {}).", strerror(errno));
     return false;
   }
 
-  memset(&s, 0, sizeof(s));
-  strcpy(s.ifr_name, "eth0");
-
-  if (0 == ioctl(fd, SIOCGIFHWADDR, &s)) {
-
-    // ptr = (unsigned char *)&s.ifr_ifru.ifru_hwaddr.sa_data[0];
-    spdlog::debug("Ethernet MAC address: {0:02X}:{1:02X}:{2:02X}:{3:02X}:{4:02X}:{5:02X}",
-                    (uint8_t) s.ifr_addr.sa_data[0],
-                    (uint8_t) s.ifr_addr.sa_data[1],
-                    (uint8_t) s.ifr_addr.sa_data[2],
-                    (uint8_t) s.ifr_addr.sa_data[3],
-                    (uint8_t) s.ifr_addr.sa_data[4],
-                    (uint8_t) s.ifr_addr.sa_data[5]);
-
-    guid.setAt(0, 0xff);
-    guid.setAt(1, 0xff);
-    guid.setAt(2, 0xff);
-    guid.setAt(3, 0xff);
-    guid.setAt(4, 0xff);
-    guid.setAt(5, 0xff);
-    guid.setAt(6, 0xff);
-    guid.setAt(7, 0xfe);
-    guid.setAt(8, s.ifr_addr.sa_data[0]);
-    guid.setAt(9, s.ifr_addr.sa_data[1]);
-    guid.setAt(10, s.ifr_addr.sa_data[2]);
-    guid.setAt(11, s.ifr_addr.sa_data[3]);
-    guid.setAt(12, s.ifr_addr.sa_data[4]);
-    guid.setAt(13, s.ifr_addr.sa_data[5]);
-    guid.setAt(14, 0);
-    guid.setAt(15, 0);
+  // name -> MAC of the usable interfaces (std::map: in name order)
+  std::map<std::string, std::array<uint8_t, 6>> macs;
+  for (struct ifaddrs *cur = iflist; cur; cur = cur->ifa_next) {
+    if (!cur->ifa_addr || (cur->ifa_addr->sa_family != AF_PACKET) || !cur->ifa_name ||
+        (cur->ifa_flags & IFF_LOOPBACK)) {
+      continue;
+    }
+    const struct sockaddr_ll *sll = (const struct sockaddr_ll *) cur->ifa_addr;
+    if (sll->sll_halen != 6) {
+      continue;
+    }
+    std::array<uint8_t, 6> mac;
+    memcpy(mac.data(), sll->sll_addr, 6);
+    if (std::all_of(mac.begin(), mac.end(), [](uint8_t b) { return b == 0; })) {
+      continue;
+    }
+    macs[cur->ifa_name] = mac;
   }
-  else {
-    spdlog::error("Failed to get hardware address (must be root?).");
-    rv = false;
+  freeifaddrs(iflist);
+
+  // eth0 first, then a universally administered address, then any
+  const std::array<uint8_t, 6> *pmac = nullptr;
+  std::string ifname;
+  auto eth0 = macs.find("eth0");
+  if (eth0 != macs.end()) {
+    ifname = eth0->first;
+    pmac   = &eth0->second;
+  }
+  for (int pass = 0; !pmac && (pass < 2); pass++) {
+    for (auto const &it : macs) {
+      bool local = (it.second[0] & 0x02) != 0; // Locally administered bit
+      if ((0 == pass) && local) {
+        continue;
+      }
+      ifname = it.first;
+      pmac   = &it.second;
+      break;
+    }
+  }
+  if (!pmac) {
+    spdlog::error("Failed to get hardware address (no network interface with one).");
+    return false;
   }
 
-  close(fd);
-  return rv;
+  const std::array<uint8_t, 6> &mac = *pmac;
+  spdlog::debug("Ethernet MAC address of {}: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                ifname,
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5]);
+
+  guid.setAt(0, 0xff);
+  guid.setAt(1, 0xff);
+  guid.setAt(2, 0xff);
+  guid.setAt(3, 0xff);
+  guid.setAt(4, 0xff);
+  guid.setAt(5, 0xff);
+  guid.setAt(6, 0xff);
+  guid.setAt(7, 0xfe);
+  for (int k = 0; k < 6; k++) {
+    guid.setAt(8 + k, mac[k]);
+  }
+  guid.setAt(14, 0);
+  guid.setAt(15, 0);
+  return true;
 
 #endif
 }

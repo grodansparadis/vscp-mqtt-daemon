@@ -19,6 +19,12 @@ TEST(Topic, ValidNames)
   EXPECT_FALSE(isValidTopicName("a/+/c"));
   EXPECT_FALSE(isValidTopicName("a/#"));
   EXPECT_FALSE(isValidTopicName(std::string("a\0b", 3)));
+  // Topics from bridges, rewrites and plugins are not decoded from a packet:
+  // they must be UTF-8 too, or a client closes the connection
+  EXPECT_TRUE(isValidTopicName("r\xC3\xA4ksm\xC3\xB6rg\xC3\xA5s"));
+  EXPECT_FALSE(isValidTopicName("a/\xFF"));
+  EXPECT_FALSE(isValidTopicName("a/\xC3"));          // Cut in the middle of a character
+  EXPECT_FALSE(isValidTopicName("a/\xED\xA0\x80")); // UTF-16 surrogate
 }
 
 // A topic goes on the wire with a 16 bit length, so names and filters

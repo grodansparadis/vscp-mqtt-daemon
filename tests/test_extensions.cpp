@@ -14,6 +14,10 @@
 #include "mqtt_server.h"
 #include "mqtt_service.h"
 
+#ifndef WIN32
+#include <sys/stat.h>
+#endif
+
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -700,6 +704,54 @@ TEST(DynSec, FileCreatedAndReloaded)
   EXPECT_FALSE(again.mayControl(kim.get(), "kim", "c"));
   std::remove(file.c_str());
 }
+
+// A document with an error part way through (a bad ACL in the second role,
+// a value of the wrong type) used to leave the clients and roles read before
+// it in place and the rest gone. Loading is all or nothing now.
+TEST(DynSec, InvalidDocumentKeepsConfiguration)
+{
+  DynamicSecurity ds;
+  std::string error;
+  ASSERT_TRUE(ds.fromJson(json::object(), error));
+  dsOne(ds, { { "command", "createClient" }, { "username", "kim" }, { "password", "k" } });
+  BrokerUserPtr user;
+  ASSERT_EQ(ds.authenticate("c", "kim", std::string("k"), "", user), EXT_ALLOW);
+
+  json bad = json::parse(R"({
+    "roles": [ { "rolename": "ok", "acls": [] },
+               { "rolename": "broken", "acls": [ { "acltype": "noSuchType", "topic": "#", "allow": true } ] } ],
+    "clients": [ { "username": "eve" } ]
+  })");
+  EXPECT_FALSE(ds.fromJson(bad, error));
+  json wrongType = json::parse(R"({ "clients": [ { "username": "eve", "disabled": "yes" } ] })");
+  EXPECT_FALSE(ds.fromJson(wrongType, error));
+  EXPECT_NE(error.find("invalid value"), std::string::npos) << error;
+
+  // kim is still there, eve never arrived
+  EXPECT_EQ(ds.authenticate("c", "kim", std::string("k"), "", user), EXT_ALLOW);
+  EXPECT_NE(ds.authenticate("c", "eve", std::string(""), "", user), EXT_ALLOW);
+}
+
+#ifndef WIN32
+// The file holds password hashes: only the owner may read it, whatever the
+// umask (it was created 0644 with the usual 022)
+TEST(DynSec, FileIsPrivate)
+{
+  std::string file = tempPath("dynsec-private.json");
+  std::remove(file.c_str());
+  mode_t old = umask(022);
+  std::string error;
+  {
+    DynamicSecurity ds;
+    ASSERT_TRUE(ds.load(file, "admin", "adminpw", error)) << error;
+  }
+  umask(old);
+  struct stat st;
+  ASSERT_EQ(stat(file.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600u);
+  std::remove(file.c_str());
+}
+#endif
 
 TEST_F(ExtBrokerTest, DynSecOverControlTopic)
 {

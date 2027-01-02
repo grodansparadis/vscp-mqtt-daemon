@@ -47,6 +47,7 @@
 #endif
 
 #include "mqtt_plugin.h"
+#include "mqtt_packet.h"
 #include "mqtt_broker.h"
 #include "mqtt_template.h"
 #include "mqtt_topic.h"
@@ -265,7 +266,7 @@ apiLog(int level, const char *text)
 int
 apiPublish(const char *topic, const void *payload, int len, int qos, int retain)
 {
-  if (!topic || len < 0 || (len && !payload)) {
+  if (!topic || len < 0 || (len && !payload) || (size_t) len > MAX_PLUGIN_PAYLOAD) {
     return -1;
   }
   Message m;
@@ -308,7 +309,7 @@ int
 apiSetPayload(vscp_broker_message *msg, const void *payload, int len)
 {
   MessageBox *box = editableBox(msg);
-  if (!box || len < 0 || (len && !payload)) {
+  if (!box || len < 0 || (len && !payload) || (size_t) len > MAX_PLUGIN_PAYLOAD) {
     return -1;
   }
   box->em->setPayload(std::string((const char *) payload, (size_t) len));
@@ -342,11 +343,16 @@ apiSetRetain(vscp_broker_message *msg, int retain)
   return 0;
 }
 
-/// Change the user name of a client in the connecting hook
+/// Change the user name of a client in the connecting hook (UTF-8, at most
+/// 65535 bytes, as a user name in CONNECT)
 int
 apiSetUsername(vscp_broker_client *client, const char *username)
 {
   if (!client || !client->internal || !username) {
+    return -1;
+  }
+  std::string name(username);
+  if ((name.size() > 65535) || !isValidUtf8(name)) {
     return -1;
   }
   ClientBox *box = (ClientBox *) client->internal;

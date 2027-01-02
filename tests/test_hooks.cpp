@@ -529,6 +529,18 @@ TEST_F(HookBrokerTest, MosquittoPluginEvents)
   EXPECT_EQ(p.topic, "mosq/rewritten");
   EXPECT_EQ(p.payload, "m1:data");
 
+  // What the plugin gives back is checked: a wildcard topic or a QoS above 2
+  // would be sent on as a broken PUBLISH, so the message is refused
+  ok.publish("mosq/badtopic", "x", 1);
+  ASSERT_TRUE(ok.nextAck(PUBACK, a));
+  EXPECT_EQ(a.reason, RC_NOT_AUTHORIZED);
+  ok.publish("mosq/badqos", "x", 1);
+  ASSERT_TRUE(ok.nextAck(PUBACK, a));
+  EXPECT_EQ(a.reason, RC_NOT_AUTHORIZED);
+  ok.publish("mosq/rewrite", "again");
+  ASSERT_TRUE(ok.nextPublish(p)); // Nothing of the refused two came through
+  EXPECT_EQ(p.payload, "m1:again");
+
   // CONTROL, answered with mosquitto_broker_publish_copy
   const std::string m1 = "m1", mosq = "mosq", none;
   ExtClient ec(m1, mosq, none, none); // It keeps references

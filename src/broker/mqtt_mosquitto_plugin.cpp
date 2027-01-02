@@ -44,6 +44,7 @@
 #ifndef WIN32
 
 #include "mqtt_mosquitto_plugin.h"
+#include "mqtt_packet.h"
 #include "mqtt_plugin.h"
 #include "mqtt_topic.h"
 
@@ -660,7 +661,18 @@ MosquittoPlugin::messageIn(const ExtClient &client, ExtMessage &msg)
       }
     }
   }
-  // The plugin may have replaced the topic and payload (with mosquitto_malloc'd memory)
+  // The plugin may have replaced the topic and payload (with mosquitto_malloc'd
+  // memory). What it gives back is checked as a client's PUBLISH would be: a
+  // wildcard or non UTF-8 topic, a QoS above 2 or a payload too big for a
+  // packet would be sent on as a broken packet, so the message is dropped.
+  if (rc == MOSQ_ERR_SUCCESS) {
+    if ((ev.topic != topic && (!ev.topic || !isValidTopicName(ev.topic))) || (ev.qos > 2) ||
+        ((ev.payload != payload || ev.payloadlen != m.payload.size()) &&
+         ((ev.payloadlen > MAX_PLUGIN_PAYLOAD) || (ev.payloadlen && !ev.payload)))) {
+      spdlog::warn("MQTT broker: Mosquitto plugin returned an invalid message (topic, QoS or payload); dropped");
+      rc = MOSQ_ERR_INVAL;
+    }
+  }
   if (rc == MOSQ_ERR_SUCCESS) {
     if (ev.topic != topic && ev.topic) {
       msg.setTopic(ev.topic);
@@ -973,7 +985,7 @@ brokerPublish(const char *clientid,
               mosquitto_property *properties)
 {
   if (!topic || payloadlen < 0 || (payloadlen > 0 && !payload) || qos < 0 || qos > 2 ||
-      !vscpbroker::isValidTopicName(topic)) {
+      (size_t) payloadlen > vscpbroker::MAX_PLUGIN_PAYLOAD || !vscpbroker::isValidTopicName(topic)) {
     return MOSQ_ERR_INVAL;
   }
   vscpbroker::Message m;

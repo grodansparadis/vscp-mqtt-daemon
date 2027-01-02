@@ -37,6 +37,7 @@
 // threads hand work over with post().
 //
 #include "mqtt_broker.h"
+#include "mqtt_file.h"
 #include "mqtt_crypto.h"
 
 #include <nlohmann/json.hpp>
@@ -2371,6 +2372,11 @@ Broker::saveState(const std::string &path, std::string &error)
 
   std::string tmp = path + ".new";
   {
+    // The file holds queued message contents: readable by the owner only
+    if (!createPrivateFile(tmp)) {
+      error = "Can not create " + tmp;
+      return false;
+    }
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) {
       error = "Can not write " + tmp;
@@ -2382,10 +2388,7 @@ Broker::saveState(const std::string &path, std::string &error)
       return false;
     }
   }
-#ifdef WIN32
-  std::remove(path.c_str());
-#endif
-  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (!replaceFile(tmp, path)) {
     error = "Can not rename " + tmp + " to " + path;
     return false;
   }

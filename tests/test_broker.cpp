@@ -11,6 +11,9 @@
 #include <sodium.h>
 
 #include <cstdio>
+#ifndef WIN32
+#include <sys/stat.h>
+#endif
 #include <deque>
 #include <memory>
 
@@ -878,6 +881,14 @@ TEST_F(BrokerTest, SaveAndLoadState)
   pub.drop();
   std::string error;
   ASSERT_TRUE(broker->saveState(path, error)) << error;
+#ifndef WIN32
+  {
+    // Queued message contents: readable by the owner only
+    struct stat st;
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600u);
+  }
+#endif
 
   make(); // A new broker, as after a restart
   ASSERT_TRUE(broker->loadState(path, error)) << error;

@@ -7,7 +7,8 @@
 
     MOSQ_EVT_BASIC_AUTH    user "mosq" password "pw" ok, wrong password refused, others deferred
     MOSQ_EVT_ACL_CHECK     writing "mosq/denied" refused, "mosq/#" allowed, others deferred
-    MOSQ_EVT_MESSAGE       "mosq/rewrite" becomes "mosq/rewritten" with payload "<client id>:<payload>"
+    MOSQ_EVT_MESSAGE       "mosq/rewrite" becomes "mosq/rewritten" with payload "<client id>:<payload>";
+                           "mosq/badtopic" gets the topic "mosq/#" and "mosq/badqos" QoS 7 (invalid)
     MOSQ_EVT_CONTROL       "$CONTROL/test/v1" answers on "$CONTROL/test/v1/response" with "pong:<payload>"
     MOSQ_EVT_EXT_AUTH_*    method "TEST-METHOD": "hello" -> continue with "challenge", then "answer" -> ok
     MOSQ_EVT_PSK_KEY       identity "mosq-psk" has key 0102030405060708
@@ -122,6 +123,14 @@ on_message(int event, void *data, void *userdata)
   int n;
   (void) event;
   (void) userdata;
+  if (strcmp(ev->topic, "mosq/badtopic") == 0) {
+    ev->topic = mosquitto_strdup("mosq/#"); /* A wildcard is no topic name */
+    return MOSQ_ERR_SUCCESS;
+  }
+  if (strcmp(ev->topic, "mosq/badqos") == 0) {
+    ev->qos = 7;
+    return MOSQ_ERR_SUCCESS;
+  }
   if (strcmp(ev->topic, "mosq/rewrite") != 0) {
     return MOSQ_ERR_SUCCESS;
   }

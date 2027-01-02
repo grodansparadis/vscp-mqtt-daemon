@@ -33,6 +33,7 @@
 // shared subscription parsing and the ACL pattern check.
 //
 #include "mqtt_topic.h"
+#include "mqtt_packet.h"
 
 namespace vscpbroker {
 
@@ -62,8 +63,10 @@ isValidTopicName(const std::string &topic)
 {
   // A topic is sent with a 16 bit length, so a longer one (built by a bridge
   // prefix, a rewrite template or a plugin) would corrupt the packet stream
+  // and it must be UTF-8: a client closes the connection on a topic that
+  // is not (topics from clients are checked when decoded, these are not)
   return !topic.empty() && topic.size() <= MAX_TOPIC_LENGTH &&
-         topic.find_first_of(std::string("+#\0", 3)) == std::string::npos;
+         topic.find_first_of(std::string("+#\0", 3)) == std::string::npos && isValidUtf8(topic);
 }
 
 /// True when the filter contains '+' or '#'

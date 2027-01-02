@@ -7,6 +7,11 @@ tagged, rename **Unreleased** to the version and date, and start a new
 
 ## Unreleased
 
+- Dynamic security: loading the file is all or nothing. A file with an error part way through (a bad ACL, a value of the wrong type) left the clients, groups and roles read before the error in place and dropped the rest; the configuration is now built aside and only replaces the current one when the whole file is valid
+- The dynamic security file (password hashes) and the broker persistence file (queued messages) are created readable by their owner only (0600); they got the process umask, usually 0644. On Windows they are replaced with MoveFileEx, so a failed replace no longer deletes the old file
+- Plugins: what a plugin gives the broker is checked as a client's PUBLISH would be. A Mosquitto plugin's message hook could return a wildcard or empty topic or a QoS above 2, and both plugin interfaces accepted payloads too big for a packet (over 256 MiB, encoded with a broken length) and, for the native interface, a user name that is not UTF-8; such messages and values are refused. Topic names from bridges, rewrites and plugins must be UTF-8 too (a client closes the connection on one that is not)
+- The GUID made from the MAC address (no `guid` in the configuration) used only `eth0` on Linux, so on systems with other interface names (`enp2s0`, `end0`, `wlan0`) it fell back to the IP address. `eth0` is still used when there is one, so existing GUIDs do not change; otherwise the first interface in name order with a factory assigned address, then one with a locally administered address (bridges, docker). On macOS an interface without an address could crash the lookup
+
 - Docs: rewrote the setup guide (`docs/setting_up_the_system.md`) for the
   current packages, apt repository, service, macOS and Windows downloads,
   build and internal broker

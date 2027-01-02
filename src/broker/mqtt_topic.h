@@ -48,7 +48,7 @@ std::vector<std::string>
 splitTopic(const std::string &topic);
 
 /// A topic name a client may publish to: not empty, at most
-/// MAX_TOPIC_LENGTH bytes, no wildcards and no U+0000
+/// MAX_TOPIC_LENGTH bytes, no wildcards and no U+0000, well formed UTF-8
 bool
 isValidTopicName(const std::string &topic);
 
